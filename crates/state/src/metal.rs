@@ -156,7 +156,7 @@ impl MetalDiscovery {
             }
         })
         .detach();
-        let to = jiff::Zoned::now().date();
+        let to = jiff::ZonedDateTime::now().date();
         let album_account = lastfm_album_account(scrobbling.read(cx));
         let from = to
             .checked_sub(jiff::Span::new().days(6))
@@ -282,7 +282,8 @@ impl MetalDiscovery {
 
     /// Returns a locally matched count from the last complete personal album chart.
     pub fn album_plays(&self, release: &Release) -> Option<AlbumPlays> {
-        if release.availability(jiff::Zoned::now().date()) != ReleaseAvailability::Released {
+        if release.availability(jiff::ZonedDateTime::now().date()) != ReleaseAvailability::Released
+        {
             return None;
         }
         self.album_library
@@ -383,7 +384,7 @@ impl MetalDiscovery {
 
     /// Automatically loads the date window, reusing fresh results for 24 hours.
     pub fn load(&mut self, cx: &mut Context<Self>) {
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         if self.follows_today && self.to != today {
             self.cancel_load();
             self.to = today;
@@ -706,7 +707,7 @@ impl MetalDiscovery {
         self.follows_today = true;
         self.release_total = 0;
         self.cancel_load();
-        self.to = jiff::Zoned::now().date();
+        self.to = jiff::ZonedDateTime::now().date();
         self.from = self
             .to
             .checked_sub(jiff::Span::new().days(6))
@@ -811,7 +812,8 @@ impl MetalDiscovery {
 
     /// Searches only when a listener requests a release. Results remain account-scoped in memory.
     pub fn resolve(&mut self, release: Release, cx: &mut Context<Self>) {
-        if release.availability(jiff::Zoned::now().date()) != ReleaseAvailability::Released {
+        if release.availability(jiff::ZonedDateTime::now().date()) != ReleaseAvailability::Released
+        {
             return;
         }
         self.dismiss_album(cx);
@@ -1487,7 +1489,7 @@ impl MetalArtist {
     /// Shows the base discography first, then applies each exact date as its request completes.
     fn check_dates(&mut self, cx: &mut Context<Self>) {
         self.cancel_dates();
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         let releases: Vec<_> = self
             .releases
             .iter()

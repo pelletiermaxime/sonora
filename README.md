@@ -70,15 +70,15 @@ The screenshots below show the upstream player; they are not screenshots of the 
     <table>
       <tr>
         <td colspan="2">
-          <img width="1556" height="967" alt="image" src="https://github.com/user-attachments/assets/c797cb19-9631-45b0-91b6-695f28f4143d" />
+          <img width="1660" height="1030" alt="Fullscreen lyrics of The Emptiness Machine" src="./.github/screenshots/now-playing.png" />
         </td>
       </tr>
       <tr>
         <td width="50%">
-          <img width="1555" height="966" alt="image" src="https://github.com/user-attachments/assets/b556bcd0-2823-485f-83f3-41e1099fdc45" />
+          <img width="1660" height="1030" alt="The Eternal Blue album with the queue open" src="./.github/screenshots/album.png" />
         </td>
         <td width="50%">
-          <img width="1555" height="966" alt="image" src="https://github.com/user-attachments/assets/f27400ab-9264-4d82-9a70-e0a60e0c3a5f" />
+          <img width="1660" height="1030" alt="The Kinokoteikoku artist page with romanized lyrics" src="./.github/screenshots/artist.png" />
         </td>
       </tr>
     </table>
@@ -203,24 +203,24 @@ in this repository rather than asking upstream to support the custom features.
 
 | Language | Translated | Coverage |
 | --- | --- | --- |
-| English (`en-US`) | 1491/1491 | 100% |
-| Deutsch (`de`) | 1030/1491 | 69% |
-| Español (`es`) | 1028/1491 | 69% |
-| Français (`fr`) | 1029/1491 | 69% |
-| Italiano (`it`) | 1028/1491 | 69% |
-| Bahasa Indonesia (`id`) | 1332/1491 | 89% |
-| 日本語 (`ja`) | 1028/1491 | 69% |
-| 한국어 (`ko`) | 1342/1491 | 90% |
-| Русский (`ru`) | 1129/1491 | 76% |
-| Українська (`uk`) | 1030/1491 | 69% |
-| Polski (`pl`) | 1030/1491 | 69% |
-| Čeština (`cs`) | 1028/1491 | 69% |
-| Português (Brasil) (`pt-BR`) | 1342/1491 | 90% |
-| Português (Portugal) (`pt-PT`) | 1028/1491 | 69% |
-| 简体中文 (`zh-CN`) | 1028/1491 | 69% |
-| Türkçe (`tr`) | 1338/1491 | 90% |
-| Shqip (`sq`) | 1028/1491 | 69% |
-| Tiếng Việt (`vi`) | 1250/1491 | 84% |
+| English (`en-US`) | 1570/1570 | 100% |
+| Deutsch (`de`) | 1425/1570 | 91% |
+| Español (`es`) | 1425/1570 | 91% |
+| Français (`fr`) | 1425/1570 | 91% |
+| Italiano (`it`) | 1425/1570 | 91% |
+| Bahasa Indonesia (`id`) | 1425/1570 | 91% |
+| 日本語 (`ja`) | 1425/1570 | 91% |
+| 한국어 (`ko`) | 1425/1570 | 91% |
+| Русский (`ru`) | 1425/1570 | 91% |
+| Українська (`uk`) | 1425/1570 | 91% |
+| Polski (`pl`) | 1425/1570 | 91% |
+| Čeština (`cs`) | 1425/1570 | 91% |
+| Português (Brasil) (`pt-BR`) | 1425/1570 | 91% |
+| Português (Portugal) (`pt-PT`) | 1425/1570 | 91% |
+| 简体中文 (`zh-CN`) | 1425/1570 | 91% |
+| Türkçe (`tr`) | 1425/1570 | 91% |
+| Shqip (`sq`) | 1425/1570 | 91% |
+| Tiếng Việt (`vi`) | 1425/1570 | 91% |
 
 <!-- i18n:end -->
 
@@ -239,13 +239,22 @@ in this repository rather than asking upstream to support the custom features.
 Sonora is built with the help of some incredible open-source projects, including:
 
 - [Zed](https://github.com/zed-industries/zed) — a wonderful editor (~~ab~~)used by all core team members. Conveniently provides `gpui` — their native Rust rendering stack.
-- [librespot](https://github.com/librespot-org/librespot) — Spotify playback and library integration.
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — certain YouTube ideas implemented in [ytmusic-rs](https://github.com/sonorahq/ytmusic-rs) :)
 
 ## Code signing policy
 
-This fork's Windows releases are unsigned. macOS bundles use ad hoc signing and are not
-notarized. Upstream's signing applications and certificates do not apply to this fork.
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by
+[SignPath Foundation](https://signpath.org).
+
+The Windows executable and installer are built by GitHub Actions from this repository and signed
+through SignPath. The macOS app and disk image are built the same way, signed with Sonora's
+Developer ID certificate and notarized by Apple.
+
+- Reviewers: members of sonorahq
+- Approvers: [@nolight132](https://github.com/nolight132)
+
+What Sonora sends over the network, and to whom, is described in the
+[privacy policy](docs/PRIVACY.md).
 
 ## License
 
@@ -263,4 +272,4 @@ Open Font License 1.1) and four interchangeable icon sets:
 [Remix Icon](https://remixicon.com) 4.8.0 (Apache 2.0) and the
 [Solar](https://www.figma.com/community/file/1166831539721848736) Linear set
 (CC BY 4.0, by 480 Design). Each pack keeps its licence beside its files in
-`assets/icons`. `THIRD-PARTY.md` lists every bundled dependency.
+`assets/icons`. [`docs/THIRD-PARTY.md`](docs/THIRD-PARTY.md) lists every bundled dependency.

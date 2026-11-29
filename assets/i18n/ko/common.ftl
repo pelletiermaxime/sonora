@@ -43,6 +43,7 @@ unit-percent = { $value }%
 unit-db = { $value } dB
 unit-hz = { $value } Hz
 unit-khz = { $value } kHz
+unit-bpm = { $value } BPM
 unit-kbps = { $value } kbps
 unit-gb = { $value } GB
 unit-mb = { $value } MB
@@ -60,6 +61,7 @@ nav-library = 내 라이브러리
 sidebar-library = 라이브러리
 nav-settings = 설정
 account-manage = 계정 관리
+account-label-numbered = { $label } ({ $number })
 nav-songs = 곡
 nav-albums = 앨범
 nav-playlists = 플레이리스트
@@ -68,7 +70,7 @@ nav-local = 로컬 음악
 nav-back = 뒤로
 nav-forward = 앞으로
 nav-trail = 탐색 기록
-nav-sidebar = 사이드바 전환
+nav-sidebar = 사이드바 표시/숨기기
 nav-sidebar-right = 가사 및 재생 목록 표시/숨기기
 nav-pinned = 고정됨
 nav-unpin = 고정 해제
@@ -94,12 +96,16 @@ library-local-unconfigured = 로컬 라이브러리 구성
 
 # app menu
 app-refresh = 새로고침
+app-dev-badge = 개발
+app-dev-build = 개발 빌드
+app-dev-build-branch = { $branch }의 개발 빌드
 downloads-active = 다운로드 중
 downloads-left = { $count ->
     [one] { $count }곡 남음
    *[other] { $count }곡 남음
 }
 downloads-eta = 약 { $minutes }분 남음
+downloads-paused = 서비스에서 일시정지됨, { $seconds }초 후 다시 시작
 downloads-cancel = 다운로드 취소
 downloads-cancel-all = 모든 다운로드 취소
 app-sign-out = 로그아웃
@@ -152,6 +158,7 @@ filter-album = 앨범 트랙 필터링
 filter-reset = 필터 초기화
 filter-duration = 재생 시간
 filter-year = 연도
+filter-tracks = 트랙 수
 filter-hide-explicit = 성인용 콘텐츠 숨기기
 filter-favorites = 즐겨찾기만
 filter-downloaded = 다운로드됨
@@ -161,7 +168,7 @@ filter-streaming-only = 스트리밍만
 
 # view
 view-list = 목록
-view-cards = 그리드
+view-cards = 바둑판식
 
 # toolbar
 tool-sort = 정렬
@@ -216,6 +223,7 @@ date-minutes-ago = { $count }분 전
 date-today = 오늘 { $time }
 date-yesterday = 어제 { $time }
 date-time = { $date }, { $time }
+date-month-year = { $year }년 { $month }
 date-full = { $year }년 { $month } { $day }일
 month-1 = 1월
 month-2 = 2월

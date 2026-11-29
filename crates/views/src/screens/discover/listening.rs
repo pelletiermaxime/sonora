@@ -12,6 +12,7 @@ use ui::{
 
 use super::{DiscoverView, Section};
 use crate::chrome::Chrome;
+use crate::chrome::metal::album_match_detail;
 
 /// Selects an all-time chart from the existing shared Last.fm history.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -195,7 +196,7 @@ impl DiscoverView {
                     ),
                     CatalogCandidate::Album(album) => (
                         album.name.clone(),
-                        format!("{} / {}", album.artists, album.release_date),
+                        album_match_detail(album),
                         "metal-open-album",
                     ),
                 };
@@ -273,7 +274,7 @@ impl DiscoverView {
             .ok()
             .and_then(|at| jiff::Timestamp::from_second(at).ok())
             .map(|at| {
-                at.to_zoned(jiff::tz::TimeZone::system())
+                at.to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%Y-%m-%d %H:%M")
                     .to_string()
             });

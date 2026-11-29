@@ -9,6 +9,20 @@ use ui::{ActiveTheme as _, Button, Card, Modal, Text};
 
 pub(crate) use state::metal_release_cover as release_cover;
 
+/// Shows the artist and any known release date when choosing among album matches.
+pub(crate) fn album_match_detail(album: &music::Album) -> String {
+    album.release_date.map_or_else(
+        || album.artists.clone(),
+        |date| {
+            format!(
+                "{} / {}",
+                album.artists,
+                crate::shared::hero::release_date_label(date)
+            )
+        },
+    )
+}
+
 /// Artist pages show band-level information in the hero; Discover keeps it on each release.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReleaseContext {
@@ -72,7 +86,7 @@ pub(crate) fn fetch_error(error: &MetalFetchError) -> SharedString {
             .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
             .map(|stamp| {
                 stamp
-                    .to_zoned(jiff::tz::TimeZone::system())
+                    .to_zoned_datetime(jiff::tz::TimeZone::system())
                     .strftime("%Y-%m-%d %H:%M %Z")
                     .to_string()
             });
@@ -104,7 +118,7 @@ pub(crate) fn release_row(
 ) -> AnyElement {
     let theme = *cx.theme();
     let state = discovery.read(cx);
-    let availability = release.availability(jiff::Zoned::now().date());
+    let availability = release.availability(jiff::ZonedDateTime::now().date());
     let (plays, info) = match context {
         ReleaseContext::Artist(_) => (0, None),
         ReleaseContext::Discover => (
@@ -336,7 +350,7 @@ pub(crate) fn album_modal(discovery: &Entity<MetalDiscovery>, cx: &App) -> Optio
                                     .truncate()
                                     .text_size(theme.text(Text::Small))
                                     .text_color(theme.muted_foreground)
-                                    .child(format!("{} / {}", album.artists, album.release_date)),
+                                    .child(album_match_detail(album)),
                             ),
                     )
                     .child(

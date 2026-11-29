@@ -544,7 +544,7 @@ impl Client {
     /// Checks one uncertain date and updates matching saved results without extending their age.
     /// Call only after saving the base discography; historical or already exact dates do no work.
     pub async fn check_date(&self, name: &str, release: &Release) -> Result<Option<String>> {
-        if !release.needs_date(jiff::Zoned::now().date()) {
+        if !release.needs_date(jiff::ZonedDateTime::now().date()) {
             return Ok(None);
         }
         let _operation = self.operation.lock().await;
@@ -816,7 +816,7 @@ impl Client {
         let releases = parse::browser_discography(html, &band)?;
         Ok(ArtistMetadata {
             candidates: vec![band.clone()],
-            band: Some(band.clone()),
+            band: Some(band),
             releases,
             browser: true,
         })
@@ -1039,7 +1039,7 @@ impl Client {
         library: &mut AlbumLibrary,
     ) -> Result<()> {
         let until = now();
-        let yesterday = jiff::Zoned::now()
+        let yesterday = jiff::ZonedDateTime::now()
             .checked_sub(jiff::Span::new().days(1))?
             .start_of_day()?
             .timestamp()

@@ -17,7 +17,7 @@ menu-remove-tracks-from-history = { $count ->
 menu-download = Download
 menu-remove-download = Remove download
 menu-downloading = Downloading. Click to stop
-menu-song-radio = Go to song radio
+menu-start-radio = Start radio
 menu-go-to-album = Go to album
 menu-go-to-artist = Go to artist
 menu-go-to-playlist = Go to playlist
@@ -130,7 +130,10 @@ cover-zoom-fit = Fit to window
 
 # confirm
 confirm-delete-track-files-title = Delete track files?
-confirm-delete-track-files = The file(s) will be permanently deleted from disk. This cannot be undone.
+confirm-delete-track-files = { $count ->
+    [one] The file will be permanently deleted from disk. This cannot be undone.
+   *[other] The { $count } files will be permanently deleted from disk. This cannot be undone.
+    }
 confirm-uninstall-widevine-title = Uninstall the Widevine module?
 confirm-uninstall-widevine = Sonora deletes the copy it downloaded from Google. Apple Music tracks stop playing until it is downloaded again.
 confirm-remove-soloist-title = Remove Soloist?

@@ -26,15 +26,16 @@ use gpui::{
     App, Bounds, Context, DisplayId, EventEmitter, Pixels, Size, Subscription, Task, Window,
     WindowBounds, point, px, size,
 };
-use music::lyrics::LOCAL;
-use music::scrobble::Account;
+use lyrics::LOCAL;
 use music::{Codec, Quality, Transcode, WritingSystem};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use rusqlite::{OptionalExtension, params};
+use scrobble::Account;
 use serde::{Deserialize, Serialize};
 use storage::Database;
 use ui::{
-    Layout, Look, Mode, Pace, Pin, Rounding, Saver, Sorting, Stillness, ThemeKind, ThemeOverrides,
+    Layout, Look, Mode, Pace, Pin, Rounding, RowSize, Saver, Sorting, Stillness, ThemeKind,
+    ThemeOverrides,
 };
 
 use self::equalizer::Profile;
@@ -353,10 +354,11 @@ const DEFAULT_STARTUP: &str = "home";
 pub const SYSTEM_FONT: &str = "auto";
 /// Every lyrics source Sonora knows by the name its provider reports, in the order a fresh
 /// install prefers them.
-pub const LYRICS_SOURCES: [&str; 10] = [
+pub const LYRICS_SOURCES: [&str; 11] = [
     LOCAL,
     "Subsonic",
     "Jellyfin",
+    "Plex",
     "Spotify",
     "YouTube Music",
     "Apple Music",
@@ -479,6 +481,9 @@ struct Values {
     jellyfin_lyrics_offered: bool,
     /// Whether lyrics show anywhere and are looked up at all.
     lyrics_enabled: bool,
+    /// Set once Plex has been added to a list saved before it existed, so a user who turns it
+    /// off afterwards is not given it back.
+    plex_lyrics_offered: bool,
     lyrics_providers: Vec<String>,
     /// Every known lyrics source, the preferred one first. Lyrics of the same kind from two
     /// sources go to the one listed higher.
@@ -489,6 +494,8 @@ struct Values {
     lyrics_prefer_word_synced: bool,
     karaoke_lyrics: bool,
     blur_lyrics: bool,
+    /// Whether lyrics without timing scroll on their own over the length of the song.
+    scroll_plain_lyrics: bool,
     romanized_lyrics: bool,
     panel_lyrics_scale: f32,
     fullscreen_lyrics_scale: f32,
@@ -555,23 +562,28 @@ pub(crate) struct LegacyScrobbler {
     pub enabled: bool,
 }
 
-/// The arrangement of the workspace's player bar, independent of its surface material.
+/// The arrangement of the workspace's player bar, independent of its surface material and of
+/// whether it floats as an island.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlayerBarLayout {
     #[default]
     Classic,
     Centered,
     Compact,
+    /// The transport, the track over a thin seek line that opens under the pointer, and the
+    /// tools, in one low row.
+    Minimal,
 }
 
 impl PlayerBarLayout {
-    pub const ALL: [Self; 3] = [Self::Classic, Self::Centered, Self::Compact];
+    pub const ALL: [Self; 4] = [Self::Classic, Self::Centered, Self::Compact, Self::Minimal];
 
     pub fn id(self) -> &'static str {
         match self {
             Self::Classic => "classic",
             Self::Centered => "centered",
             Self::Compact => "compact",
+            Self::Minimal => "minimal",
         }
     }
 
@@ -581,6 +593,7 @@ impl PlayerBarLayout {
             Self::Classic => "settings-player-bar-classic",
             Self::Centered => "settings-player-bar-centered",
             Self::Compact => "settings-player-bar-compact",
+            Self::Minimal => "settings-player-bar-minimal",
         }
     }
 
@@ -589,7 +602,51 @@ impl PlayerBarLayout {
         match id {
             "centered" => Self::Centered,
             "compact" => Self::Compact,
+            "minimal" => Self::Minimal,
             _ => Self::Classic,
+        }
+    }
+}
+
+/// When the player bar floats over the page as a rounded island rather than running along the
+/// window's foot. The island holds the chosen layout, and a window without room for it keeps
+/// the bar whatever the choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlayerBarIsland {
+    #[default]
+    Off,
+    /// Only on a vast window, where a bar across the whole foot would stretch thin.
+    Wide,
+    /// As soon as the window has room for the layout as an island.
+    Fits,
+}
+
+impl PlayerBarIsland {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Wide, Self::Fits];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Wide => "wide",
+            Self::Fits => "fits",
+        }
+    }
+
+    /// The segment's Fluent key, resolved by the view when it renders the choice.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Off => "settings-player-bar-island-off",
+            Self::Wide => "settings-player-bar-island-wide",
+            Self::Fits => "settings-player-bar-island-fits",
+        }
+    }
+
+    /// Reads a saved choice, keeping the bar for missing or unknown ones.
+    pub fn from_id(id: &str) -> Self {
+        match id {
+            "wide" => Self::Wide,
+            "fits" => Self::Fits,
+            _ => Self::Off,
         }
     }
 }
@@ -645,12 +702,19 @@ struct Appearance {
     visualizer_absolute: bool,
     visualizer_screens: VisualizerScreens,
     player_bar_layout: String,
+    /// When the player bar floats as an island, by its id. See `PlayerBarIsland`.
+    player_bar_island: String,
+    /// Whether the island stands in the middle of the page between the sidebars rather than in
+    /// the middle of the window.
+    player_bar_island_page: bool,
     player_bar_transparent: bool,
     /// Whether the player bar's right clock counts down what is left of the track instead of
     /// showing its length.
     player_bar_time_left: bool,
     icons: String,
     rounding: String,
+    /// How tall table rows stand, by its id. See `RowSize`.
+    row_size: String,
     /// How wide pages stretch on a wide window, by its id. See `PageWidth`.
     page_width: String,
     /// Whether the app paints its frosted treatments. The key kept its old name, which stood
@@ -675,8 +739,13 @@ struct Appearance {
     ))]
     window_rounding: String,
     window_controls: bool,
+    /// Whether the window controls Sonora draws are colored dots. Set only in settings.json.
     #[cfg(not(target_os = "macos"))]
     traffic_light_controls: bool,
+    /// Whether the dots swap minimize and maximize, so they keep the order of the plain controls
+    /// with close at the outer edge. Set only in settings.json.
+    #[cfg(not(target_os = "macos"))]
+    traffic_light_reversed: bool,
     controls_on_left: bool,
     reduce_motion: String,
     motion_pace: String,
@@ -770,15 +839,17 @@ impl Default for Values {
             subsonic_lyrics_offered: false,
             jellyfin_lyrics_offered: false,
             lyrics_enabled: true,
+            plex_lyrics_offered: false,
             lyrics_provider_priority: lyrics_priority(&[]),
             // Kugou and NetEase, the last two, start switched off.
-            lyrics_providers: LYRICS_SOURCES[..8]
+            lyrics_providers: LYRICS_SOURCES[..9]
                 .iter()
                 .map(|name| name.to_string())
                 .collect(),
             lyrics_prefer_word_synced: true,
             karaoke_lyrics: true,
             blur_lyrics: true,
+            scroll_plain_lyrics: true,
             romanized_lyrics: true,
             panel_lyrics_scale: DEFAULT_LYRICS_SCALE,
             fullscreen_lyrics_scale: DEFAULT_LYRICS_SCALE,
@@ -812,7 +883,19 @@ impl Values {
     /// The values as they are used, with whatever a hand edit or an older Sonora left settled.
     fn settled(mut self) -> Self {
         self.settle_equalizer();
+        self.settle_island();
         self
+    }
+
+    /// Turns the Island layout of nightly builds into the Minimal layout it drew, floating
+    /// whenever it fits as that layout did.
+    // TODO(0.52.0): remove once no nightly settings name the island layout.
+    fn settle_island(&mut self) {
+        let appearance = &mut self.appearance;
+        if appearance.player_bar_layout == "island" {
+            appearance.player_bar_layout = PlayerBarLayout::Minimal.id().to_owned();
+            appearance.player_bar_island = PlayerBarIsland::Fits.id().to_owned();
+        }
     }
 }
 
@@ -966,10 +1049,13 @@ impl Default for Appearance {
             visualizer_absolute: false,
             visualizer_screens: VisualizerScreens::default(),
             player_bar_layout: PlayerBarLayout::default().id().to_owned(),
+            player_bar_island: PlayerBarIsland::default().id().to_owned(),
+            player_bar_island_page: true,
             player_bar_transparent: true,
             player_bar_time_left: false,
             icons: icons::BASE.to_owned(),
             rounding: Rounding::Rounded.id().to_owned(),
+            row_size: RowSize::default().id().to_owned(),
             page_width: PageWidth::default().id().to_owned(),
             blur: true,
             blur_window: true,
@@ -987,6 +1073,8 @@ impl Default for Appearance {
             window_controls: true,
             #[cfg(not(target_os = "macos"))]
             traffic_light_controls: false,
+            #[cfg(not(target_os = "macos"))]
+            traffic_light_reversed: false,
             controls_on_left: false,
             reduce_motion: Stillness::default().id().to_owned(),
             motion_pace: Pace::default().id().to_owned(),
@@ -1053,18 +1141,25 @@ impl AppSettings {
         let (values, writable, disk, broken) = match parsed {
             Some((Ok(values), bytes)) => (values.settled(), writable, Some(bytes), None),
             Some((Err(_), bytes)) if empty_settings(&bytes) => {
-                (Values::default().settled(), writable, Some(bytes), None)
+                let values = Values {
+                    subsonic_lyrics_offered: true,
+                    jellyfin_lyrics_offered: true,
+                    plex_lyrics_offered: true,
+                    ..Values::default()
+                };
+                (values.settled(), writable, Some(bytes), None)
             }
             Some((Err(error), _)) => {
                 log::warn!("settings: cannot parse {}: {error}", path.display());
                 (Values::default().settled(), false, None, Some(error.line()))
             }
-            // The default provider list already has Subsonic and Jellyfin, so a fresh install marks
-            // them offered and a user who turns one off does not get it back on the next launch.
+            // The default provider list already has Subsonic, Jellyfin and Plex, so a fresh install
+            // marks them offered and a user who turns one off does not get it back on the next launch.
             None => {
                 let values = Values {
                     subsonic_lyrics_offered: true,
                     jellyfin_lyrics_offered: true,
+                    plex_lyrics_offered: true,
                     ..Values::default()
                 };
                 (values.settled(), writable, None, None)
@@ -1319,6 +1414,10 @@ impl AppSettings {
         self.values.blur_lyrics
     }
 
+    pub fn scroll_plain_lyrics(&self) -> bool {
+        self.values.scroll_plain_lyrics
+    }
+
     pub fn romanized_lyrics(&self) -> bool {
         self.values.romanized_lyrics
     }
@@ -1513,9 +1612,26 @@ impl AppSettings {
         self.values.appearance.adaptive_theme
     }
 
-    /// The arrangement of the workspace's playback controls. Unknown saved ids use Classic.
+    /// The arrangement of the workspace's playback controls. Unknown saved ids use Classic, and
+    /// so does Compact while the bar may float as an island, which is as low in every layout.
+    /// Compact stays saved and comes back once the island is off.
     pub fn player_bar_layout(&self) -> PlayerBarLayout {
-        PlayerBarLayout::from_id(&self.values.appearance.player_bar_layout)
+        match PlayerBarLayout::from_id(&self.values.appearance.player_bar_layout) {
+            PlayerBarLayout::Compact if self.player_bar_island() != PlayerBarIsland::Off => {
+                PlayerBarLayout::Classic
+            }
+            layout => layout,
+        }
+    }
+
+    /// When the player bar floats as an island. Unknown saved ids keep the bar.
+    pub fn player_bar_island(&self) -> PlayerBarIsland {
+        PlayerBarIsland::from_id(&self.values.appearance.player_bar_island)
+    }
+
+    /// Whether the island stands in the middle of the page rather than of the window.
+    pub fn player_bar_island_page(&self) -> bool {
+        self.values.appearance.player_bar_island_page
     }
 
     /// Whether the listener asked for a see-through player bar. What the bar does is
@@ -1584,6 +1700,11 @@ impl AppSettings {
         &self.values.appearance.rounding
     }
 
+    /// How tall table rows stand. An unknown saved id reads as standard.
+    pub fn row_size(&self) -> RowSize {
+        RowSize::from_id(&self.values.appearance.row_size)
+    }
+
     /// How wide pages stretch on a wide window. An unknown saved id reads as centred.
     pub fn page_width(&self) -> PageWidth {
         PageWidth::from_id(&self.values.appearance.page_width)
@@ -1623,6 +1744,7 @@ impl AppSettings {
         Look {
             kind: ThemeKind::from_id(self.theme()),
             rounding: Rounding::from_id(self.rounding()),
+            rows: self.row_size(),
             font: self.font_size(),
             transparent: self.transparent(),
             transparency: self.transparency(),
@@ -1663,6 +1785,12 @@ impl AppSettings {
     #[cfg(not(target_os = "macos"))]
     pub fn traffic_light_controls(&self) -> bool {
         self.values.appearance.traffic_light_controls
+    }
+
+    /// Whether the traffic light controls swap minimize and maximize.
+    #[cfg(not(target_os = "macos"))]
+    pub fn traffic_light_reversed(&self) -> bool {
+        self.values.appearance.traffic_light_reversed
     }
 
     pub fn controls_on_left(&self) -> bool {
@@ -1963,6 +2091,11 @@ impl AppSettings {
 
     pub fn set_blur_lyrics(&mut self, blur: bool, cx: &mut Context<Self>) {
         self.values.blur_lyrics = blur;
+        self.schedule_save(cx);
+    }
+
+    pub fn set_scroll_plain_lyrics(&mut self, scroll: bool, cx: &mut Context<Self>) {
+        self.values.scroll_plain_lyrics = scroll;
         self.schedule_save(cx);
     }
 
@@ -2496,6 +2629,17 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    /// Applies when the player bar floats as an island and saves it.
+    pub fn set_player_bar_island(&mut self, island: PlayerBarIsland, cx: &mut Context<Self>) {
+        self.values.appearance.player_bar_island = island.id().to_owned();
+        self.schedule_save(cx);
+    }
+
+    pub fn set_player_bar_island_page(&mut self, page: bool, cx: &mut Context<Self>) {
+        self.values.appearance.player_bar_island_page = page;
+        self.schedule_save(cx);
+    }
+
     /// Lets the page scroll under the player bar, or restores the solid bar below the page.
     pub fn set_player_bar_transparent(&mut self, transparent: bool, cx: &mut Context<Self>) {
         self.values.appearance.player_bar_transparent = transparent;
@@ -2552,6 +2696,11 @@ impl AppSettings {
 
     pub fn set_rounding(&mut self, rounding: impl Into<String>, cx: &mut Context<Self>) {
         self.values.appearance.rounding = rounding.into();
+        self.schedule_save(cx);
+    }
+
+    pub fn set_row_size(&mut self, rows: RowSize, cx: &mut Context<Self>) {
+        self.values.appearance.row_size = rows.id().to_owned();
         self.schedule_save(cx);
     }
 
@@ -2633,12 +2782,6 @@ impl AppSettings {
 
     pub fn set_window_controls(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.values.appearance.window_controls = shown;
-        self.schedule_save(cx);
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    pub fn set_traffic_light_controls(&mut self, traffic_light: bool, cx: &mut Context<Self>) {
-        self.values.appearance.traffic_light_controls = traffic_light;
         self.schedule_save(cx);
     }
 
@@ -3070,6 +3213,7 @@ fn offer_new_lyrics(mut values: Values) -> Values {
     let sources = [
         (&mut values.subsonic_lyrics_offered, "Subsonic"),
         (&mut values.jellyfin_lyrics_offered, "Jellyfin"),
+        (&mut values.plex_lyrics_offered, "Plex"),
     ];
     for (offered, name) in sources {
         if !*offered {
@@ -3446,8 +3590,6 @@ fn place_lyrics_provider(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
     use crate::queue::Stub;
     use ui::PinKind;
@@ -3457,11 +3599,10 @@ mod tests {
         let values: Values = serde_json::from_str("{}").unwrap();
         assert!(values.taskbar_progress);
 
-        let root = scratch("taskbar-progress");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("settings.json");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
         fs::write(&path, r#"{"taskbar_progress": false}"#).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let settings = AppSettings::load_from(path, store);
         assert!(!settings.taskbar_progress());
     }
@@ -3474,10 +3615,9 @@ mod tests {
             PageWidth::Centered
         );
 
-        let root = scratch("page-width-default");
-        fs::create_dir_all(&root).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
-        let settings = AppSettings::load_from(root.join("settings.json"), store);
+        let root = tempfile::tempdir().unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = AppSettings::load_from(root.path().join("settings.json"), store);
         assert_eq!(settings.page_width(), PageWidth::Centered);
     }
 
@@ -3486,29 +3626,27 @@ mod tests {
         assert_eq!(PageWidth::from_id("wide"), PageWidth::Wide);
         assert_eq!(PageWidth::from_id("bogus"), PageWidth::Centered);
 
-        let root = scratch("page-width-wide");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("settings.json");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
         fs::write(&path, r#"{"appearance": {"page_width": "wide"}}"#).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let settings = AppSettings::load_from(path, store);
         assert_eq!(settings.page_width(), PageWidth::Wide);
     }
 
     #[test]
     fn page_width_survives_a_restart() {
-        let root = scratch("page-width-restart");
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("settings.json");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
         fs::write(&path, r#"{"appearance": {"page_width": "wide"}}"#).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let before = AppSettings::load_from(path.clone(), store);
         assert_eq!(before.page_width(), PageWidth::Wide);
 
         // Write what a save would write, then load again as a fresh launch does.
         let saved = serde_json::to_vec(&before.values).unwrap();
         fs::write(&path, saved).unwrap();
-        let store = StateStore::new(Database::at(root.join("state.sqlite")));
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let after = AppSettings::load_from(path, store);
         assert_eq!(after.page_width(), PageWidth::Wide);
     }
@@ -3522,6 +3660,7 @@ mod tests {
                 LOCAL,
                 "Subsonic",
                 "Jellyfin",
+                "Plex",
                 "Spotify",
                 "YouTube Music",
                 "Apple Music",
@@ -3551,7 +3690,7 @@ mod tests {
     fn lyrics_priority_ignores_unknown_and_duplicate_sources_and_appends_missing_ones() {
         let order = lyrics_priority(&["LrcLib".into(), "unknown".into(), "LrcLib".into()]);
         assert_eq!(order[0], "LrcLib");
-        assert_eq!(order.len(), 10);
+        assert_eq!(order.len(), LYRICS_SOURCES.len());
         assert!(!order.iter().any(|name| name == "unknown"));
         assert_eq!(order.iter().filter(|name| *name == "LrcLib").count(), 1);
     }
@@ -3713,20 +3852,11 @@ mod tests {
         }
     }
 
-    fn scratch(name: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        std::env::temp_dir().join(format!(
-            "sonora-{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ))
-    }
-
     #[test]
     fn runtime_state_round_trips_through_sqlite() {
-        let root = scratch("state");
-        let path = root.join("state.sqlite");
-        let store = StateStore::new(Database::at(path.clone()));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state.sqlite");
+        let store = StateStore::new(Database::at(path));
         let state = StateValues {
             volume: 0.2,
             provider: "youtube".to_owned(),
@@ -3742,10 +3872,6 @@ mod tests {
         assert_eq!(loaded.provider, "youtube");
         assert!(loaded.sidebar_right_open);
         assert_eq!(loaded.pinned.len(), 1);
-
-        drop(store);
-        fs::remove_file(path).expect("test database is removed");
-        fs::remove_dir(root).expect("test directory is removed");
     }
 
     fn ids(pinned: &[Held]) -> Vec<&str> {
