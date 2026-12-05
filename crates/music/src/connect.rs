@@ -216,10 +216,17 @@ pub struct Elsewhere {
 /// Available devices and the playback Sonora is observing.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Roster {
-    /// A local player that registers independently of Sonora.
-    pub local: Option<Device>,
     pub devices: Vec<Device>,
     pub elsewhere: Option<Elsewhere>,
+}
+
+/// What a device in pairing mode asks of the account that signs it in: its own OAuth client,
+/// and the PKCE challenge and DPoP key thumbprint the code it receives has to be bound to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pairing {
+    pub client_id: String,
+    pub challenge: String,
+    pub jkt: String,
 }
 
 /// One person in a group session.
@@ -305,8 +312,6 @@ pub enum Request {
     Publish(Option<std::sync::Arc<Snapshot>>),
     Transfer(String),
     Control(String, Command),
-    /// Controls the separately registered player on this computer.
-    ControlLocal(Command),
     /// Advances within the remote queue to a specific occurrence.
     Jump {
         device: String,

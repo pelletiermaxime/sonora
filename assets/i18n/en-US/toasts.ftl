@@ -26,6 +26,7 @@ toast-playlist-imported-partly = Imported { $name }, leaving out { $count ->
        *[other] { $count } songs
     } not in your library
 toast-playlist-import-empty = None of the songs in { $name } are in your library
+toast-playlist-folder-unscanned = { $name } is not one of your music folders
 toast-playlist-exported = Playlist exported
 toast-file-dialog-failed = Could not open the file dialog
 toast-queued-track = { $name } added to the queue
@@ -78,6 +79,8 @@ toast-soloist-refused = Soloist can no longer sign in
 toast-soloist-ready = Spotify now plays through Soloist
 toast-soloist-remove-failed = Soloist could not be removed
 toast-sign-in-to-play = { $name } only streams to a signed-in listener
+toast-plan-refused = { $name } only plays music on a paid plan
+toast-plan-upgrade = See plans
 toast-restore-failed = { $name } could not sign back in, so Sonora carried on without it
 toast-session-invalidated = Your { $name } session was invalidated
 toast-sign-in = Sign in
@@ -158,6 +161,8 @@ toast-sessions-server-saved = Sessions server saved
 toast-sessions-server-empty = Type the address of your server first
 toast-sessions-server-malformed = That does not read as a server address
 toast-sessions-server-silent = No Sonora Sessions server answers at this address, so it was not saved
+toast-cover-server-saved = Cover server saved
+toast-cover-server-empty = Type the address of your cover server first
 
 # trouble
 trouble-offline = No connection
@@ -188,6 +193,7 @@ toast-downloads-cancelled = { $count ->
 toast-settings-broken = Fix line { $name } of settings.json to save changes
 toast-tray-unavailable = There is no system tray to put the icon in
 toast-link-copied = Link copied
+toast-share-failed = The server could not make a share link
 toast-lyrics-copied = Lyrics copied
 toast-link-sign-in = Sign in to { $name } to open this link
 toast-keybind-taken = { $name } no longer has that shortcut
@@ -212,6 +218,16 @@ toast-scan-issues = { $count ->
 }
 toast-folder-removed = Removed { $name }
 toast-folder-missing = { $name } is no longer on disk
+toast-station-not-saved = The radio station could not be saved
+toast-station-not-removed = The radio station could not be removed
+toast-stations-imported = { $count ->
+    [one] Imported one radio station
+   *[other] Imported { $count } radio stations
+}
+toast-stations-none-found = No radio stations found in this file
+toast-stations-not-imported = The radio stations could not be imported
+toast-stations-exported = Radio stations exported
+toast-stations-not-exported = The radio stations could not be exported
 toast-history-removed = { $count ->
     [one] Removed from history
    *[other] Removed { $count } songs from history

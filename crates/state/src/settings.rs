@@ -12,11 +12,11 @@ pub use self::equalizer::equalizer_profile_label;
 pub use self::themes::{ThemeFamily, ThemeOffer, ThemeVariant};
 pub(crate) use self::themes::{is_own_link, read_link as read_theme_link};
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -335,6 +335,10 @@ fn system_font() -> String {
 
 /// How long a save waits after the last change, so a slider drag lands as one write.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
+/// The `app_state` row of the runtime state.
+const RUNTIME: &str = "runtime";
+/// The `app_state` row of the resumed track's position, newer than the runtime state's own.
+const RESUME_POSITION: &str = "resume_position";
 const SAVE_RETRY_DELAY: Duration = Duration::from_secs(1);
 const SAVE_RETRIES: usize = 3;
 /// How long the watcher waits for files to go quiet before reading them.
@@ -354,7 +358,7 @@ const DEFAULT_STARTUP: &str = "home";
 pub const SYSTEM_FONT: &str = "auto";
 /// Every lyrics source Sonora knows by the name its provider reports, in the order a fresh
 /// install prefers them.
-pub const LYRICS_SOURCES: [&str; 11] = [
+pub const LYRICS_SOURCES: [&str; 10] = [
     LOCAL,
     "Subsonic",
     "Jellyfin",
@@ -362,7 +366,6 @@ pub const LYRICS_SOURCES: [&str; 11] = [
     "Spotify",
     "YouTube Music",
     "Apple Music",
-    "Musixmatch",
     "LrcLib",
     "Kugou",
     "NetEase",
@@ -448,6 +451,11 @@ struct Values {
     discord_provider_button: bool,
     artwork_for_local_files: bool,
     discord_upload_covers: bool,
+    /// Whether covers are uploaded to the official cover server rather than
+    /// `discord_cover_server`.
+    discord_cover_official: bool,
+    /// The address of the cover server to upload to instead of the official one, as typed.
+    discord_cover_server: String,
     lyrics_for_local_files: bool,
     /// The output device to play on, as a cpal device id, or `None` to follow the system's
     /// default. Kept while the device is gone, so playback returns to it, and cleared once it is
@@ -532,7 +540,7 @@ struct Values {
     silenced_requirements: Vec<String>,
     /// Scrobbling accounts as Sonora kept them here before they moved into the accounts folder.
     /// The first launch that finds one moves it out, and only one that cannot move stays.
-    // TODO(0.52.0): remove this field and the migration that reads it.
+    // Keep the migration for fork users upgrading directly from before 1.0.9.
     #[serde(rename = "scrobbling", skip_serializing_if = "BTreeMap::is_empty")]
     legacy_scrobbling: BTreeMap<String, LegacyScrobbler>,
     /// Linked scrobbling services, by slug, that the user switched off. Their link stays.
@@ -553,7 +561,6 @@ struct Values {
 }
 
 /// A scrobbling account as `settings.json` held it, with its on switch beside the secrets.
-// TODO(0.52.0): remove with `Values::legacy_scrobbling`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct LegacyScrobbler {
@@ -827,6 +834,8 @@ impl Default for Values {
             discord_provider_button: true,
             artwork_for_local_files: true,
             discord_upload_covers: true,
+            discord_cover_official: true,
+            discord_cover_server: String::new(),
             lyrics_for_local_files: true,
             output_device: None,
             output_rate: None,
@@ -842,7 +851,7 @@ impl Default for Values {
             plex_lyrics_offered: false,
             lyrics_provider_priority: lyrics_priority(&[]),
             // Kugou and NetEase, the last two, start switched off.
-            lyrics_providers: LYRICS_SOURCES[..9]
+            lyrics_providers: LYRICS_SOURCES[..8]
                 .iter()
                 .map(|name| name.to_string())
                 .collect(),
@@ -883,19 +892,7 @@ impl Values {
     /// The values as they are used, with whatever a hand edit or an older Sonora left settled.
     fn settled(mut self) -> Self {
         self.settle_equalizer();
-        self.settle_island();
         self
-    }
-
-    /// Turns the Island layout of nightly builds into the Minimal layout it drew, floating
-    /// whenever it fits as that layout did.
-    // TODO(0.52.0): remove once no nightly settings name the island layout.
-    fn settle_island(&mut self) {
-        let appearance = &mut self.appearance;
-        if appearance.player_bar_layout == "island" {
-            appearance.player_bar_layout = PlayerBarLayout::Minimal.id().to_owned();
-            appearance.player_bar_island = PlayerBarIsland::Fits.id().to_owned();
-        }
     }
 }
 
@@ -975,26 +972,55 @@ impl Default for StateValues {
     }
 }
 
-/// The `runtime` row of the `app_state` table: one JSON blob, replaced whole on every save.
-/// Every call goes through one kept connection, because playback saves every few seconds and
-/// opening the database again parses its whole schema each time.
+/// Stages the runtime JSON and resume position for writes through a shared SQLite connection.
+/// Saving the whole runtime state clears the separate position saved before it.
 struct StateStore {
     database: Database,
-    connection: RefCell<Option<rusqlite::Connection>>,
+    /// Held for the whole of a write, so two writers never interleave.
+    connection: Mutex<Option<rusqlite::Connection>>,
+    /// What no writer has taken yet.
+    staged: Mutex<Staged>,
+}
+
+/// The state waiting to be written: the encoded runtime state, and the position the resumed
+/// track has moved to since it was encoded.
+#[derive(Default)]
+struct Staged {
+    runtime: Option<String>,
+    position: Option<f32>,
+}
+
+impl Staged {
+    fn is_empty(&self) -> bool {
+        self.runtime.is_none() && self.position.is_none()
+    }
+
+    /// Puts back what a failed write took, under anything newer staged meanwhile. A newer
+    /// runtime state carries a newer position too.
+    fn restore(&mut self, failed: Staged) {
+        if self.runtime.is_some() {
+            return;
+        }
+        self.runtime = failed.runtime;
+        if self.position.is_none() {
+            self.position = failed.position;
+        }
+    }
 }
 
 impl StateStore {
     fn new(database: Database) -> Self {
         Self {
             database,
-            connection: RefCell::new(None),
+            connection: Mutex::new(None),
+            staged: Mutex::new(Staged::default()),
         }
     }
 
     /// Runs `work` on the kept connection, opening one when there is none. A failure drops the
     /// connection, so the next call starts from a fresh one.
     fn with<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> Result<T>) -> Result<T> {
-        let mut kept = self.connection.borrow_mut();
+        let mut kept = lock(&self.connection);
         let connection = match kept.take() {
             Some(connection) => connection,
             None => self.database.open()?,
@@ -1006,34 +1032,72 @@ impl StateStore {
         done
     }
 
+    /// The runtime state, with the resumed track at the position saved after it. A database
+    /// from before the position had a row of its own has the position in the blob alone.
     fn load(&self) -> Result<Option<StateValues>> {
-        let encoded: Option<String> = self.with(|connection| {
-            connection
-                .query_row(
-                    "SELECT value FROM app_state WHERE key = 'runtime'",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()
-                .context("cannot read app state")
+        let (encoded, position): (Option<String>, Option<String>) = self.with(|connection| {
+            let value = |key: &str| {
+                connection
+                    .query_row(
+                        "SELECT value FROM app_state WHERE key = ?",
+                        params![key],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .context("cannot read app state")
+            };
+            Ok((value(RUNTIME)?, value(RESUME_POSITION)?))
         })?;
-        encoded
-            .map(|encoded| serde_json::from_str(&encoded).context("cannot decode app state"))
-            .transpose()
+        let Some(encoded) = encoded else {
+            return Ok(None);
+        };
+        let mut state: StateValues =
+            serde_json::from_str(&encoded).context("cannot decode app state")?;
+        if let (Some(resume), Some(position)) = (
+            state.resume.as_mut(),
+            position.and_then(|position| position.parse().ok()),
+        ) {
+            resume.position = position;
+        }
+        Ok(Some(state))
     }
 
-    fn save(&self, state: &StateValues) -> Result<()> {
+    /// Encodes `state` as the next value to write, replacing one no writer has taken yet. It
+    /// carries the position, so a position staged before it is dropped.
+    fn stage(&self, state: &StateValues) -> Result<()> {
         let encoded = serde_json::to_string(state).context("cannot encode app state")?;
-        self.with(|connection| {
-            connection
-                .execute(
-                    "INSERT INTO app_state (key, value) VALUES ('runtime', ?)
-                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                    params![encoded],
-                )
-                .context("cannot save app state")
-        })?;
+        *lock(&self.staged) = Staged {
+            runtime: Some(encoded),
+            position: None,
+        };
         Ok(())
+    }
+
+    /// Stages where the resumed track has moved to, without encoding the rest of the state.
+    fn stage_position(&self, position: f32) {
+        lock(&self.staged).position = Some(position);
+    }
+
+    /// Takes the latest staged values while holding the connection and writes them in order.
+    /// A failed write leaves values staged unless newer ones arrived, and the UI thread calls this only on quit.
+    fn write_staged(&self) -> Result<()> {
+        self.with(|connection| {
+            let staged = std::mem::take(&mut *lock(&self.staged));
+            if staged.is_empty() {
+                return Ok(());
+            }
+            let written = write_state(connection, &staged);
+            if written.is_err() {
+                lock(&self.staged).restore(staged);
+            }
+            written.context("cannot save app state")
+        })
+    }
+
+    #[cfg(test)]
+    fn save(&self, state: &StateValues) -> Result<()> {
+        self.stage(state)?;
+        self.write_staged()
     }
 }
 
@@ -1096,9 +1160,13 @@ pub struct AppSettings {
     themes: Vec<ThemeVariant>,
     /// The bundled themes and `themes`, grouped the way the Appearance page lists them.
     families: Vec<ThemeFamily>,
-    store: StateStore,
+    store: Arc<StateStore>,
     save: Option<Task<()>>,
     save_state: Option<Task<()>>,
+    /// The debounced write of the resumed track's position alone.
+    save_position: Option<Task<()>>,
+    /// Set from a runtime state change until the debounce stages it for writing.
+    state_changed: bool,
     watch: Option<Subscription>,
     writable: bool,
     /// What `settings.json` held when it was last read or written, so the watcher can tell our
@@ -1183,9 +1251,11 @@ impl AppSettings {
             path,
             themes,
             families,
-            store,
+            store: Arc::new(store),
             save: None,
             save_state: None,
+            save_position: None,
+            state_changed: false,
             watch: None,
             writable,
             disk,
@@ -1321,6 +1391,16 @@ impl AppSettings {
     /// a temporary public host, so the Discord status can show it. On unless the user turns it off.
     pub fn discord_upload_covers(&self) -> bool {
         self.values.discord_upload_covers
+    }
+
+    /// Whether covers are uploaded to the official cover server.
+    pub fn discord_cover_official(&self) -> bool {
+        self.values.discord_cover_official
+    }
+
+    /// The address of the cover server to use instead of the official one, as typed.
+    pub fn discord_cover_server(&self) -> &str {
+        &self.values.discord_cover_server
     }
 
     pub fn lyrics_for_local_files(&self) -> bool {
@@ -1489,7 +1569,6 @@ impl AppSettings {
     }
 
     /// The scrobbling accounts an older Sonora left in `settings.json`, keyed by service slug.
-    // TODO(0.52.0): remove with `Values::legacy_scrobbling`.
     pub(crate) fn legacy_scrobbling(&self) -> &BTreeMap<String, LegacyScrobbler> {
         &self.values.legacy_scrobbling
     }
@@ -2029,6 +2108,19 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    pub fn set_discord_cover_official(&mut self, official: bool, cx: &mut Context<Self>) {
+        self.values.discord_cover_official = official;
+        self.schedule_save(cx);
+    }
+
+    pub fn set_discord_cover_server(&mut self, server: String, cx: &mut Context<Self>) {
+        if self.values.discord_cover_server == server {
+            return;
+        }
+        self.values.discord_cover_server = server;
+        self.schedule_save(cx);
+    }
+
     pub fn set_lyrics_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.values.lyrics_enabled = enabled;
         self.schedule_save(cx);
@@ -2209,7 +2301,6 @@ impl AppSettings {
 
     /// Drops the legacy accounts that now live in the accounts folder, keeping the on switch of
     /// each. `moved` pairs a service slug with whether it was on.
-    // TODO(0.52.0): remove with `Values::legacy_scrobbling`.
     pub(crate) fn forget_legacy_scrobbling(
         &mut self,
         moved: &[(String, bool)],
@@ -2231,12 +2322,14 @@ impl AppSettings {
         self.state.tables.get(table).cloned().unwrap_or_default()
     }
 
+    /// Saves quietly: a column drag calls this on every move, and the table already shows the
+    /// layout it hands in, while waking every settings observer would rebuild far more.
     pub fn set_table(&mut self, table: &str, layout: Layout, cx: &mut Context<Self>) {
         if self.state.tables.get(table) == Some(&layout) {
             return;
         }
         self.state.tables.insert(table.to_owned(), layout);
-        self.schedule_state_save(cx);
+        self.save_state_quietly(cx);
     }
 
     pub fn view_or(&self, table: &str, fallback: Mode) -> Mode {
@@ -2297,7 +2390,8 @@ impl AppSettings {
         self.state.resume.as_ref()
     }
 
-    /// Records where playback picks up on the next launch. See `carry` for what survives.
+    /// Records where playback picks up on the next launch. See `carry` for what survives. Saves
+    /// quietly, since only startup reads it and every queue edit and track change calls this.
     pub fn set_resume(&mut self, resume: Option<Resume>, cx: &mut Context<Self>) {
         let mut resume = resume;
         if let Some(next) = resume.as_mut() {
@@ -2307,10 +2401,11 @@ impl AppSettings {
             return;
         }
         self.state.resume = resume;
-        self.schedule_state_save(cx);
+        self.save_state_quietly(cx);
     }
 
-    /// Saves quietly, since playback calls this on every position tick.
+    /// Saves quietly, since playback calls this every few seconds while it plays. Only the
+    /// position is written, not the whole state with the queue it carries.
     pub fn set_resume_position(&mut self, position: f32, cx: &mut Context<Self>) {
         let Some(resume) = self.state.resume.as_mut() else {
             return;
@@ -2319,7 +2414,24 @@ impl AppSettings {
             return;
         }
         resume.position = position;
-        self.save_state_quietly(cx);
+        // a whole save on its way carries the position with the rest
+        if self.state_changed {
+            return;
+        }
+        self.store.stage_position(position);
+        self.save_position = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let Ok(store) = this.update(cx, |this, _| this.store.clone()) else {
+                return;
+            };
+            let written = cx
+                .background_executor()
+                .spawn(async move { store.write_staged() })
+                .await;
+            if let Err(error) = written {
+                log::error!("settings: cannot save the resume position: {error:#}");
+            }
+        }));
     }
 
     /// Pins at `gap`, a slot counted among the pins of the providers in `slugs`. An existing pin
@@ -2345,16 +2457,28 @@ impl AppSettings {
         self.schedule_state_save(cx);
     }
 
+    /// Saves quietly: a drag of the edge calls this on every move, and the sidebar holds its
+    /// own width and fold while it runs, reading these only when it is built.
     pub fn set_sidebar(&mut self, width: f32, open: bool, rail: bool, cx: &mut Context<Self>) {
+        if self.state.sidebar_width == width
+            && self.state.sidebar_open == open
+            && self.state.sidebar_rail == rail
+        {
+            return;
+        }
         self.state.sidebar_width = width;
         self.state.sidebar_open = open;
         self.state.sidebar_rail = rail;
-        self.schedule_state_save(cx);
+        self.save_state_quietly(cx);
     }
 
+    /// Saves quietly, for the same reason as `set_sidebar`.
     pub fn set_sidebar_right_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        if self.state.sidebar_right_width == width {
+            return;
+        }
         self.state.sidebar_right_width = width;
-        self.schedule_state_save(cx);
+        self.save_state_quietly(cx);
     }
 
     pub fn set_sidebar_right_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -2823,7 +2947,8 @@ impl AppSettings {
             return;
         }
         self.state.window = Some(frame);
-        self.schedule_state_save(cx);
+        // Nothing draws the stored frame, so a move or resize wakes no observer.
+        self.save_state_quietly(cx);
     }
 
     /// Wakes observers and debounces a `settings.json` write.
@@ -2858,18 +2983,51 @@ impl AppSettings {
         self.save_state_quietly(cx);
     }
 
-    /// Debounces a `state.sqlite` write without waking settings observers.
+    /// Debounces a `state.sqlite` write without waking settings observers. The state is encoded
+    /// on the UI thread and written on a background one.
     fn save_state_quietly(&mut self, cx: &mut Context<Self>) {
+        self.state_changed = true;
         self.save_state = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
-            this.update(cx, |this, _| this.save_state_now()).ok();
+            let Ok(store) = this.update(cx, |this, _| this.stage_state()) else {
+                return;
+            };
+            // Should a newer save drop this task before the write runs, the value stays staged
+            // and that save writes it.
+            let written = cx
+                .background_executor()
+                .spawn(async move { store.write_staged() })
+                .await;
+            if let Err(error) = written {
+                log::error!("settings: cannot save app state: {error:#}");
+            }
         }));
     }
 
-    fn save_state_now(&self) {
-        if let Err(error) = self.store.save(&self.state) {
+    /// Stages the current runtime state for the next write and hands back the store to write it.
+    fn stage_state(&mut self) -> Arc<StateStore> {
+        self.state_changed = false;
+        if let Err(error) = self.store.stage(&self.state) {
             log::error!("settings: cannot save app state: {error:#}");
         }
+        self.store.clone()
+    }
+
+    /// Writes any runtime state not yet on disk before the app exits, waiting for a write
+    /// already under way.
+    pub fn save_state_on_quit(&mut self, cx: &mut Context<Self>) {
+        cx.on_app_quit(|this, _| {
+            this.save_state = None;
+            this.save_position = None;
+            if this.state_changed {
+                this.stage_state();
+            }
+            if let Err(error) = this.store.write_staged() {
+                log::error!("settings: cannot save app state on quit: {error:#}");
+            }
+            std::future::ready(())
+        })
+        .detach();
     }
 
     /// Tells the user that `settings.json` could not be written, once per run of failed saves.
@@ -3060,7 +3218,16 @@ impl AppSettings {
                 }
             }
         }));
-        trigger.send(FileChanges::ALL).ok();
+        // An edit made between `load` and the watch would go unseen, and app saves would then
+        // refuse to overwrite it. Reading the one settings file again is a byte comparison when
+        // nothing changed. The themes are not read again: they cost far more, and a missed edit
+        // there only shows at the next one.
+        trigger
+            .send(FileChanges {
+                settings: true,
+                themes: false,
+            })
+            .ok();
     }
 
     /// Reloads changed sources together so a theme and its selection appear at once.
@@ -3356,7 +3523,6 @@ fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<(
 
 /// Settings without the scrobbling accounts an older Sonora kept in them, so the backup of the
 /// file they are moved out of does not keep a copy. Settings without them come back unchanged.
-// TODO(0.52.0): remove with `Values::legacy_scrobbling` and back up `previous` as it is.
 fn without_scrobbling(previous: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let Ok(mut values) =
         serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(json(previous))
@@ -3418,6 +3584,37 @@ fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
         log::debug!("settings: cannot sync {}: {error}", parent.display());
     }
     Ok(())
+}
+
+/// Writes the staged runtime state and position in one transaction. The runtime state carries
+/// the position it was encoded with, so it drops the position's own row, and a position staged
+/// after it goes over it.
+fn write_state(connection: &rusqlite::Connection, staged: &Staged) -> rusqlite::Result<()> {
+    let transaction = connection.unchecked_transaction()?;
+    let put = |key: &str, value: &str| {
+        transaction.execute(
+            "INSERT INTO app_state (key, value) VALUES (?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )
+    };
+    if let Some(runtime) = &staged.runtime {
+        put(RUNTIME, runtime)?;
+        transaction.execute(
+            "DELETE FROM app_state WHERE key = ?",
+            params![RESUME_POSITION],
+        )?;
+    }
+    if let Some(position) = staged.position {
+        put(RESUME_POSITION, &position.to_string())?;
+    }
+    transaction.commit()
+}
+
+/// Locks `mutex` even after a panic elsewhere poisoned it, since neither the kept connection nor
+/// the staged text is ever left half changed.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn settings_path() -> PathBuf {
@@ -3664,7 +3861,6 @@ mod tests {
                 "Spotify",
                 "YouTube Music",
                 "Apple Music",
-                "Musixmatch",
                 "LrcLib",
                 "Kugou",
                 "NetEase"
@@ -3746,7 +3942,7 @@ mod tests {
             provider: provider.to_owned(),
             position,
             current: Some(Stub {
-                id: playing.to_owned(),
+                id: playing.into(),
                 ..Stub::default()
             }),
             ..Resume::default()

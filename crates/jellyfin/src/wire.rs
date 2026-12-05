@@ -9,7 +9,7 @@ use std::time::Duration;
 use music::escape;
 use music::{
     Album, ArtistRef, CoverSize, Credit, Encoding, Genre, LyricsLine, LyricsWord, Playlist,
-    ReleaseType, SavedArtist, Track, UserProfile, Voice, iso_8601_to_epoch,
+    ReleaseType, SavedArtist, Track, TrackId, UserProfile, Voice, iso_8601_to_epoch,
 };
 use serde::Deserialize;
 
@@ -313,7 +313,7 @@ impl Covers {
         let (artists, artist_refs) = artists_of(&item.artist_items, &item.artists);
         let credits = credits(&item, &artist_refs);
         Track {
-            id: Some(item.id.clone()),
+            id: Some(TrackId::Provider(item.id.clone())),
             name: item.name.clone().unwrap_or_default(),
             playable: true,
             artists,
@@ -563,4 +563,16 @@ fn credits(item: &Item, artists: &[ArtistRef]) -> Vec<Credit> {
         })
         .chain(others)
         .collect()
+}
+
+/// Shrinks the size limits on an image URL built by [`Covers`], leaving room for a wide picture.
+/// Returns `None` if the URL has no supported size limits or cannot shrink.
+pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
+    let (base, sides) = url.rsplit_once("&maxWidth=")?;
+    let (width, height) = sides.split_once("&maxHeight=")?;
+    if width != height || !base.contains("/Images/Primary?tag=") {
+        return None;
+    }
+    let side = music::cover::fitted_thumbnail_side(edge, width.parse().ok()?)?;
+    Some(format!("{base}&maxWidth={side}&maxHeight={side}"))
 }

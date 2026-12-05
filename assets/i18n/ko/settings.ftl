@@ -413,7 +413,9 @@ settings-lyrics-for-local-files-detail = 로컬 파일의 메타데이터를 사
 settings-artwork-for-local-files = 로컬 파일 앨범 아트 찾기
 settings-artwork-for-local-files-detail = 로컬 파일의 메타데이터를 사용하여 Discord 상태에 표시할 커버를 Deezer에서 찾습니다.
 settings-discord-upload-covers = 커버 업로드
-settings-discord-upload-covers-detail = 온라인에서 찾은 이미지 대신 정확한 앨범 커버가 상태에 표시되도록 서버나 로컬 파일의 커버를 uguu.se에 3시간 동안 업로드합니다.
+settings-discord-upload-covers-detail = 온라인에서 찾은 이미지 대신 정확한 앨범 커버가 상태에 표시되도록 서버나 로컬 파일의 커버를 covers.sonorahq.org에 3시간 동안 업로드합니다.
+settings-discord-cover-official = 공식 커버 서버 사용
+settings-discord-cover-server-hint = https://covers.example.com
 settings-karaoke-lyrics = 노래방 스타일 가사
 settings-karaoke-lyrics-detail = 타이밍 정보가 있는 경우 가사를 단어별로 강조 표시합니다.
 settings-blur-lyrics = 비활성 줄 흐리게 처리
@@ -443,8 +445,7 @@ settings-lyrics-provider-jellyfin = Jellyfin
 settings-lyrics-provider-plex = Plex
 settings-lyrics-provider-spotify = Spotify
 settings-lyrics-provider-youtube = YouTube Music
-settings-lyrics-provider-apple-music = Apple Music
-settings-lyrics-provider-musixmatch = Musixmatch
+settings-lyrics-provider-lrc-red = lrc.red
 settings-lyrics-provider-lrclib = LRCLIB
 settings-lyrics-provider-kugou = Kugou
 settings-lyrics-provider-netease = NetEase
@@ -506,7 +507,10 @@ settings-choose-folder = 폴더 선택…
 settings-add-folder = 폴더 추가
 settings-remove-folder = 폴더 제거
 settings-open-folder = 폴더 열기
+settings-update-metadata = 메타데이터 업데이트
+settings-update-metadata-tooltip = 수정일이 변경된 곡만 업데이트합니다.
 settings-rescan = 다시 스캔
+settings-rescan-tooltip = 전체 라이브러리 다시 스캔
 settings-scan-walking = 스캔 중…
 settings-scan-done = { $seconds }초 만에 완료됨
 settings-version = 버전
@@ -522,7 +526,14 @@ settings-team = 팀
 settings-role-lead-maintainer = 수석 관리자
 settings-role-maintainer = 관리자
 settings-role-contributor = 기여자
-settings-notice = Copyright © 2026 Sonora Contributors. Sonora는 어떠한 보증도 제공하지 않습니다. 본 프로그램은 자유 소프트웨어이며 GNU 일반 공중 사용 허가서(GPL) 버전 3 이상의 조건에 따라 재배포할 수 있습니다. Sonora는 비공식 앱이며 Spotify AB와 제휴 관계가 없습니다.
+# Under the team, beside the faces of a few of them.
+settings-team-others = { $count ->
+    [one] 외 기여자 { $count }명
+   *[other] 외 기여자 { $count }명
+}
+# Under the team, a link to the page about how the project uses AI tools.
+settings-ai = 개발 과정에서 AI를 어떻게 사용하는지 알아보기
+settings-notice = Copyright © 2026 Sonora Contributors. Sonora는 어떠한 보증도 제공하지 않습니다. 본 프로그램은 자유 소프트웨어이며 GNU 일반 공중 사용 허가서(GPL) 버전 3 이상의 조건에 따라 재배포할 수 있습니다. Sonora는 비공식 클라이언트입니다.
 
 # themes
 theme-system = 시스템
@@ -601,6 +612,9 @@ settings-log-detail = Sonora 실행 중 기록된 내용입니다. 버그 제보
 settings-log-open = 로그 열기
 
 settings-music-folders = 음악 폴더
+settings-radio-stations = 라디오 방송국
+settings-radio-stations-detail = 스트림 주소로 청취하는 인터넷 라디오입니다. 방송국을 추가하면 사이드바에 '라디오'가 표시됩니다.
+settings-radio-stations-none = 방송국이 아직 없습니다.
 settings-looking = 찾는 중…
 settings-downloading = 다운로드 중…
 settings-installing = 설치 중…

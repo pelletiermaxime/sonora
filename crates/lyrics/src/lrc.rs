@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use music::{LyricsLane, LyricsLine, LyricsWord, Voice};
 
-use super::romanize;
 const HOMOGLYPHS: &[(char, char)] = &[
     ('а', 'a'),
     ('в', 'b'),
@@ -80,12 +79,23 @@ const SECTIONS: &[&str] = &[
     "outro",
 ];
 
+/// The ID tags an LRC sheet carries in its header, such as `[ar: Artist]` or `[length: 03:12]`.
+const HEADER_TAGS: &[&str] = &[
+    "ar", "al", "ti", "au", "lr", "by", "re", "ve", "la", "id", "#", "tool", "length", "offset",
+];
+
 pub fn parse(lrc: &str) -> Vec<LyricsLine> {
     let mut shift = 0i64;
     let mut lines: Vec<LyricsLine> = Vec::new();
     for line in lrc.lines() {
         if let Some(ms) = offset_of(line) {
             shift += ms;
+            continue;
+        }
+        if let Some(lane) = background(line) {
+            if let Some(previous) = lines.last_mut() {
+                previous.secondary.push(lane);
+            }
             continue;
         }
         lines.extend(read(line));
@@ -95,6 +105,43 @@ pub fn parse(lrc: &str) -> Vec<LyricsLine> {
     }
     normalize(&mut lines);
     lines
+}
+
+/// Unsynced lyrics without the LRC header some sources leave in them.
+pub fn untagged(text: &str) -> String {
+    text.lines()
+        .filter(|line| !header(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned()
+}
+
+/// Whether unsynced lyrics say nothing but that the song is instrumental, as an `[Instrumental]`
+/// label alone under an optional LRC header.
+pub fn only_instrumental(text: &str) -> bool {
+    untagged(text)
+        .trim_matches(['[', ']', '(', ')'])
+        .trim()
+        .eq_ignore_ascii_case("instrumental")
+}
+
+/// Whether a line is one ID tag of an LRC header, such as `[ar: Artist]`.
+fn header(line: &str) -> bool {
+    let Some(tag) = line
+        .trim()
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    let Some((name, _)) = tag.split_once(':') else {
+        return false;
+    };
+    let name = name.trim();
+    HEADER_TAGS
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
 }
 
 fn offset_of(line: &str) -> Option<i64> {
@@ -124,9 +171,22 @@ fn apply_shift(lines: &mut [LyricsLine], ms: i64) {
                 word.end = shift(word.end);
             }
         }
+        for lane in &mut line.secondary {
+            lane.start = shift(lane.start);
+            lane.end = lane.end.map(shift);
+            if let Some(words) = lane.words.as_mut() {
+                for word in words {
+                    word.start = shift(word.start);
+                    word.end = shift(word.end);
+                }
+            }
+        }
     }
 }
 
+/// Puts parsed lines in the shape every sheet is shown in: in order, closed, without section
+/// labels, stamps or spoofed letters, with bracketed asides as background lanes. Romanization is
+/// left to [`crate::romanize::Romanizer`], once a sheet is picked to be shown.
 pub fn normalize(lines: &mut Vec<LyricsLine>) {
     lines.sort_by_key(|line| line.start);
     close(lines);
@@ -161,7 +221,6 @@ pub fn normalize(lines: &mut Vec<LyricsLine>) {
     unwiden(&mut normalized);
     bracket(&mut normalized);
     recapitalize(&mut normalized);
-    romanize::apply(&mut normalized);
     *lines = normalized;
 }
 
@@ -770,6 +829,7 @@ fn read(line: &str) -> Vec<LyricsLine> {
         rest = tail.trim_start();
     }
 
+    let (rest, voice) = sung_by(rest);
     let (rest, closed) = closed_at(rest);
     let (mut text, mut words) = spoken(rest);
     let last = stamps.len().saturating_sub(1);
@@ -789,10 +849,48 @@ fn read(line: &str) -> Vec<LyricsLine> {
                 romanized: None,
                 words: words.map(|words| shifted(words, start)),
                 secondary: Vec::new(),
-                voice: Voice::Lead,
+                voice,
             }
         })
         .collect()
+}
+
+/// Reads the `v1:` or `v2:` singer prefix that Apple Music exports put before a line's text.
+/// Apple numbers its singers `v1`, `v2` and so on and the whole group `v1000`, so `v1` and the
+/// group stay lead and every other singer is the counter voice.
+fn sung_by(rest: &str) -> (&str, Voice) {
+    let Some((tag, text)) = rest.split_once(':') else {
+        return (rest, Voice::Lead);
+    };
+    let Some(number) = tag.strip_prefix(['v', 'V']) else {
+        return (rest, Voice::Lead);
+    };
+    if number.is_empty() || !number.bytes().all(|digit| digit.is_ascii_digit()) {
+        return (rest, Voice::Lead);
+    }
+    let voice = match number {
+        "1" | "1000" => Voice::Lead,
+        _ => Voice::Counter,
+    };
+    (text.trim_start(), voice)
+}
+
+/// Reads a `[bg: <mm:ss.xx>word …]` line, the background vocal that Apple Music exports write on
+/// its own line under the line it belongs to.
+fn background(line: &str) -> Option<LyricsLane> {
+    let body = line.trim().strip_prefix("[bg:")?.strip_suffix(']')?;
+    let (text, words) = spoken(body);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let words = words?;
+    Some(LyricsLane {
+        start: words.first()?.start,
+        end: words.last().map(|word| word.end),
+        text,
+        romanized: None,
+        words: Some(words),
+    })
 }
 
 fn shifted(words: Vec<LyricsWord>, start: Duration) -> Vec<LyricsWord> {

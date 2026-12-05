@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 
 use anyhow::{Context as _, Result};
-use music::{MusicApi, RadioSeed, Track};
+use music::features::{CollectionRadio, Radio};
+use music::{MusicApi, RadioSeed, Track, TrackId};
 
 /// How few tracks may be left to play before the next stretch of radio is asked for. Asking this
 /// early keeps the wait for the station off the gap between two tracks.
@@ -45,29 +46,25 @@ pub fn runs_low(ahead: usize) -> bool {
 }
 
 /// Keeps the playable tracks that are not among `heard`, the ids a queue already holds.
-pub fn unheard(tracks: &mut Vec<Track>, heard: &HashSet<String>) {
-    tracks.retain(|track| {
-        track.playable
-            && track
-                .id
-                .as_ref()
-                .is_some_and(|id| !heard.contains(id.as_str()))
-    });
+pub fn unheard(tracks: &mut Vec<Track>, heard: &HashSet<TrackId>) {
+    tracks
+        .retain(|track| track.playable && track.id.as_ref().is_some_and(|id| !heard.contains(id)));
 }
 
 /// The radio of the `seed` collection `id`, from its start or from the continuation `from`.
 ///
-/// A provider that builds such a radio itself (`native`) is asked first. Any other, or one that
-/// fails or answers with nothing, gets a blend of the track radios of a few of the collection's
-/// songs picked at random. It opens with the first of them alone, the way a song's radio opens
-/// with the song, so playback starts as soon as the collection is read and the radio follows.
-/// Each later stretch blends a few more of them until the seeds run out, and none of the seeds
-/// is dealt out again.
+/// A provider that builds such a radio itself (`native`, when its seeds name `seed`) is asked
+/// first. Any other, or one that fails or answers with nothing, gets a blend of the track radios
+/// of a few of the collection's songs picked at random. It opens with the first of them alone,
+/// the way a song's radio opens with the song, so playback starts as soon as the collection is
+/// read and the radio follows. Each later stretch blends a few more of them until the seeds run
+/// out, and none of the seeds is dealt out again.
 pub async fn collection_radio(
     client: &dyn MusicApi,
+    radio: &dyn Radio,
+    native: Option<&dyn CollectionRadio>,
     seed: RadioSeed,
     id: &str,
-    native: bool,
     from: Option<&str>,
 ) -> Result<(Vec<Track>, Option<String>)> {
     if let Some(from) = from {
@@ -75,13 +72,18 @@ pub async fn collection_radio(
             Some(rest) => {
                 let mut lines = rest.lines().filter(|line| !line.is_empty());
                 let at = lines.next().and_then(|at| at.parse().ok()).unwrap_or(0);
-                blend(client, lines.map(str::to_owned).collect(), at).await
+                blend(radio, lines.map(str::to_owned).collect(), at).await
             }
-            None => client.collection_radio(seed, id, Some(from)).await,
+            None => {
+                native
+                    .context("the provider builds no radio from a collection")?
+                    .collection_radio(seed, id, Some(from))
+                    .await
+            }
         };
     }
-    if native {
-        match client.collection_radio(seed, id, None).await {
+    if let Some(native) = native.filter(|native| native.seeds().contains(&seed)) {
+        match native.collection_radio(seed, id, None).await {
             Ok((tracks, next)) if !tracks.is_empty() => return Ok((tracks, next)),
             Ok(_) => log::warn!("station: the {seed:?} radio of {id} came back empty, blending"),
             Err(error) => log::warn!("station: no {seed:?} radio of {id}, blending: {error:#}"),
@@ -102,7 +104,7 @@ pub async fn collection_radio(
     songs.truncate(BLEND_SEEDS);
     let seeds = songs
         .iter()
-        .filter_map(|song| song.id.clone())
+        .filter_map(|song| song.provider_id().map(str::to_owned))
         .collect::<Vec<_>>();
     let opener = songs
         .into_iter()
@@ -158,7 +160,7 @@ impl Station {
 /// skipped, and the stretch fails only when every one of them did. It ends the radio once no
 /// seed is left after it.
 async fn blend(
-    client: &dyn MusicApi,
+    radio: &dyn Radio,
     seeds: Vec<String>,
     at: usize,
 ) -> Result<(Vec<Track>, Option<String>)> {
@@ -168,7 +170,7 @@ async fn blend(
     let radios = futures::future::join_all(
         round
             .iter()
-            .map(|seed| async move { client.track_radio(seed, None).await }),
+            .map(|seed| async move { radio.track_radio(seed, None).await }),
     )
     .await;
     let mut failure = None;
@@ -200,7 +202,9 @@ fn continuation(seeds: &[String], at: usize) -> String {
 
 /// Whether `track` is one of the collection's songs the radio grew from.
 fn seeded(track: &Track, seeds: &[String]) -> bool {
-    track.id.as_ref().is_some_and(|id| seeds.contains(id))
+    track
+        .provider_id()
+        .is_some_and(|id| seeds.iter().any(|seed| seed == id))
 }
 
 /// Deals the tracks of `lanes` out in turn, first of each, then second of each, leaving out any

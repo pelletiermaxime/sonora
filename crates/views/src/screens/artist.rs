@@ -5,8 +5,8 @@ use gpui::accesskit::{Role, Toggled};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, FontWeight, Pixels, Point, Render, ScrollEvent,
-    ScrollHandle, SharedString, WeakEntity, Window, div, linear_color_stop, linear_gradient, point,
-    px, relative,
+    ScrollHandle, SharedString, Task, WeakEntity, Window, div, linear_color_stop, linear_gradient,
+    point, px, relative,
 };
 
 use crate::chrome::Chrome;
@@ -14,6 +14,7 @@ use crate::chrome::metal::DiscographyTab;
 use crate::shared::blend::Joined;
 use crate::shared::cells;
 use i18n::t;
+use music::features::Playcounts;
 use music::{SavedArtist, Track};
 use state::{AppSettings, ArtistDetail, Io, MetalArtist, Origin, Playback, Shelf, Sonora};
 use ui::ActiveTheme as _;
@@ -25,10 +26,11 @@ use ui::{
 };
 
 use crate::chrome::tools;
-use crate::chrome::{Toolbar, Tooled};
+use crate::chrome::{Tool, Toolbar, Tooled};
 use crate::shared::about::{AboutArtist, about_modal};
 use crate::shared::album_grid::CardGrid;
 use crate::shared::cards::{self, ReleaseFilter};
+use crate::shared::countdown;
 use crate::shared::cover_viewer::CoverViewer;
 use crate::shared::hero::{HeroMetaStrip, HeroPlayButton, PageHero};
 use crate::shared::menus::{ItemMenu, artist_menu};
@@ -160,6 +162,7 @@ pub(crate) struct ArtistView {
     /// The recommendation rails under the releases, in page order: appears-on.
     rails: Vec<Rail>,
     cover_viewer: Entity<CoverViewer>,
+    countdown_tick: Option<Task<()>>,
 }
 
 impl ArtistView {
@@ -206,10 +209,9 @@ impl ArtistView {
             Sonora::global(cx)
                 .session
                 .read(cx)
-                .capabilities()
-                .playcounts,
+                .features_of(Shelf::Streaming)
+                .has::<Playcounts>(),
         );
-        let scroll = scrollbar.read(cx).scroll().clone();
         let table = cx.new(|cx| {
             let menu_scrollbar = cx.new(|_| Scrollbar::inset().watching(id));
             crate::shared::tracks::follow_downloads(cx);
@@ -237,7 +239,7 @@ impl ArtistView {
             delegate.set_layout(saved, cx);
             delegate.set_limit(Some(LISTED), cx);
             delegate.set_sorting(sorting.flatten(), cx);
-            TableState::new(delegate, cx).follow(scroll)
+            TableState::new(delegate, cx).follow(&scrollbar, cx)
         });
 
         cx.subscribe(&detail, |_, _, event, cx| {
@@ -365,6 +367,7 @@ impl ArtistView {
             release_tile: Pixels::ZERO,
             rails: Vec::new(),
             cover_viewer,
+            countdown_tick: None,
         }
     }
 
@@ -619,6 +622,9 @@ impl ArtistView {
                 .child(picture(top).blur(blur))
         });
 
+        // The box meets the sheet's top corners, and the frame that rounds them only paints over
+        // the page, which a see-through window cannot hide. The box takes their curve itself.
+        let corners = crate::chrome::Chrome::sheet_corners(cx);
         Some(
             div()
                 .absolute()
@@ -627,6 +633,9 @@ impl ArtistView {
                 .right(-inset)
                 .h(height)
                 .overflow_hidden()
+                .rounded_tl(corners.top_left)
+                .rounded_tr(corners.top_right)
+                .clip_corners()
                 .fade_edges(Pixels::ZERO, below)
                 .map(|this| match wash {
                     Some(wash) => this.child(picture(Pixels::ZERO).blur(wash)),
@@ -654,17 +663,13 @@ impl ArtistView {
 
     fn favorite_button(&self, cx: &App) -> Option<Button> {
         let theme = *cx.theme();
-        // A provider with no followed artists has nothing for this to toggle.
-        if !Sonora::global(cx)
+        let target = self.saved_artist(cx)?;
+        // Without a provider holding the artist there is nothing for this to toggle.
+        Sonora::global(cx)
             .session
             .read(cx)
-            .capabilities()
-            .follow_artists
-        {
-            return None;
-        }
+            .client_of(Shelf::of(&target.id))?;
         let library = Sonora::global(cx).library.clone();
-        let target = self.saved_artist(cx)?;
         let saved = library.read(cx).saved_artist(&target.id);
 
         let heart = Button::new("artist-toggle-library")
@@ -830,6 +835,56 @@ impl ArtistView {
 
         let at = (-scroll.offset().y + moved).max(Pixels::ZERO);
         scroll.set_offset(point(Pixels::ZERO, -at));
+    }
+
+    /// Links to the album the provider highlights while its countdown is active. Once the
+    /// countdown ends the page fetches the artist again, which brings the release into the
+    /// discography.
+    fn upcoming_release(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let release_at = self
+            .detail
+            .read(cx)
+            .artist()
+            .and_then(|artist| artist.upcoming_release.as_ref())
+            .map(|release| release.release_at);
+        let Some(remaining) = countdown::label(release_at, &mut self.countdown_tick, cx) else {
+            if release_at.is_some() {
+                let detail = self.detail.clone();
+                cx.defer(move |cx| detail.update(cx, |detail, cx| detail.reload_released(cx)));
+            }
+            return None;
+        };
+        let release = self
+            .detail
+            .read(cx)
+            .artist()
+            .and_then(|artist| artist.upcoming_release.as_ref());
+        let album = &release?.album;
+        let opened = SharedString::from(album.id.clone());
+        let id = (gpui::ElementId::from("upcoming-release"), opened.clone());
+        Some(
+            div()
+                .pt_6()
+                .child(
+                    ui::spoken_heading(
+                        "artist-countdown-heading",
+                        t!("release-countdown-heading"),
+                        2,
+                        cx,
+                    )
+                    .pb_2(),
+                )
+                .child(
+                    Card::new(id, album.name.clone())
+                        .cover(album.cover.clone().or_else(|| album.cover_large.clone()))
+                        .description(remaining.clone())
+                        .meta(remaining)
+                        .press(move |_, _, cx| {
+                            router::navigate(router::Destination::Album(opened.clone()), cx)
+                        }),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The Releases grid. The rows go into a `Deck`, so an artist with a long discography
@@ -1038,7 +1093,6 @@ impl ArtistView {
                         count: appears,
                         tile: card,
                         columns,
-                        tabs: None,
                     },
                     window,
                     cx,
@@ -1710,7 +1764,7 @@ impl Tooled for ArtistView {
         self.toolbar.clone()
     }
 
-    fn tools(&self, _cx: &App) -> Vec<AnyElement> {
+    fn tools(&self, _cx: &App) -> Vec<Tool> {
         let viewed = self.me.clone();
 
         vec![tools::views(&self.popovers, self.mode, move |mode, cx| {
@@ -1788,6 +1842,7 @@ impl Render for ArtistView {
             .artist()
             .is_some_and(|artist| artist.banner.is_some());
         let margin = crate::chrome::Chrome::margin(window, cx);
+        let sides = crate::chrome::Chrome::sides(Pixels::ZERO, window, cx);
         let rise = match banner_shown {
             true => ((self.width + (inset + margin) * 2.) / BANNER_BOX - inset - cover)
                 .max(cover * BANNER_RISE_LEAST)
@@ -1801,6 +1856,7 @@ impl Render for ArtistView {
             Mode::List => self.listed(cx),
         };
         let favorites = self.favorites_link(cx);
+        let upcoming = self.upcoming_release(cx);
         let grid = self.releases(window, cx);
         let about = self.about(cx);
         while self.rails.is_empty() {
@@ -1824,7 +1880,7 @@ impl Render for ArtistView {
             .child(
                 div()
                     .relative()
-                    .px(margin)
+                    .map(|this| sides.pad(this))
                     .pt(rise)
                     .children(banner)
                     .child(head)
@@ -1846,8 +1902,9 @@ impl Render for ArtistView {
             )
             .child(
                 div()
-                    .px(margin)
+                    .map(|this| sides.pad(this))
                     .child(tracks)
+                    .children(upcoming)
                     .child(self.metal_discography(cx))
                     .children(grid)
                     .child(self.empath_similar(cx))

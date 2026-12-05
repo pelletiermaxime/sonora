@@ -26,14 +26,14 @@ pub struct Seen {
     pub portrait: Option<String>,
 }
 
-/// Everything the last scan recorded, laid out for a walk: entries by path, and the children of
-/// every folder, so a folder whose time has not moved can be listed from memory instead of from
-/// the disk.
+/// Indexed files and folders by path, with cached listings for unchanged folders.
 #[derive(Default)]
 pub struct Remembered {
     pub files: HashMap<PathBuf, Known>,
     pub folders: HashMap<PathBuf, Seen>,
     children: HashMap<PathBuf, Children>,
+    /// Set by `distrust`, so no folder is listed from memory.
+    distrusted: bool,
 }
 
 #[derive(Default)]
@@ -48,13 +48,20 @@ impl Remembered {
         self.children.get(folder)
     }
 
-    /// Whether a folder is recorded with exactly this modification time, which is what makes it
-    /// safe to list from memory. A folder's time moves when an entry is added, removed or
-    /// renamed, so only an edit in place hides from it.
+    /// Whether the folder timestamp matches the one recorded by the last scan. On Unix this is
+    /// the inode change time, which also changes when the folder's permissions change.
     pub fn unchanged(&self, folder: &Path, mtime: i64) -> bool {
-        self.folders
-            .get(folder)
-            .is_some_and(|seen| seen.mtime == mtime)
+        !self.distrusted
+            && self
+                .folders
+                .get(folder)
+                .is_some_and(|seen| seen.mtime == mtime)
+    }
+
+    /// Forces the walk to list each folder and stat each file. Unreachable folders keep their
+    /// recorded art and portrait.
+    pub fn distrust(&mut self) {
+        self.distrusted = true;
     }
 }
 
@@ -103,8 +110,8 @@ impl Index {
         }
     }
 
-    /// Forgets every folder, so the next scan lists them all again and stats every file. This is
-    /// what the Rescan button means: do not trust what you remember.
+    /// Forgets every folder, so the next scan lists them all again and stats every file.
+    #[cfg(test)]
     pub fn distrust(&self) {
         let forgotten = self
             .cache
@@ -227,15 +234,10 @@ impl Index {
         let connection = self.cache.open()?;
         let mut remembered = Remembered::default();
 
-        // Old rows lack the fields only a fresh tag probe can supply. Retain their paths.
+        // Each row is parsed once, in `parse`, which also turns away the old rows that lack the
+        // fields only a fresh tag probe can supply. Their paths are kept.
         let mut files = connection
-            .prepare(
-                "SELECT path, parent, mtime, size,
-                    CASE WHEN json_valid(track) THEN
-                        CASE WHEN json_type(track, '$.track.moods') = 'array' THEN track END
-                    END
-                 FROM local_files",
-            )
+            .prepare("SELECT path, parent, mtime, size, track FROM local_files")
             .context("cannot read the file index")?;
         let rows = files
             .query_map([], |row| {
@@ -458,22 +460,25 @@ fn write_folders(connection: &Connection, folders: &[(PathBuf, Seen)]) -> Result
 /// parses keeps its path with no tags, so its folder still lists it and the file is read again.
 type Parsed = (String, String, i64, i64, Option<Tagged>);
 
-fn parse(rows: Vec<(String, String, i64, i64, Option<String>)>) -> Vec<Parsed> {
+fn parse(mut rows: Vec<(String, String, i64, i64, Option<String>)>) -> Vec<Parsed> {
     let threads = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
     let chunk = rows.len().div_ceil(threads).max(1);
 
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
-        for chunk in rows.chunks(chunk) {
+        for chunk in rows.chunks_mut(chunk) {
             workers.push(scope.spawn(|| {
                 chunk
-                    .iter()
+                    .iter_mut()
                     .map(|(path, parent, mtime, size, track)| {
-                        let tagged = track
-                            .as_deref()
-                            .and_then(|track| serde_json::from_str::<Tagged>(track).ok())
-                            .map(Tagged::restored);
-                        (path.clone(), parent.clone(), *mtime, *size, tagged)
+                        let tagged = track.as_deref().and_then(tagged).map(Tagged::restored);
+                        (
+                            std::mem::take(path),
+                            std::mem::take(parent),
+                            *mtime,
+                            *size,
+                            tagged,
+                        )
                     })
                     .collect::<Vec<_>>()
             }));
@@ -485,6 +490,16 @@ fn parse(rows: Vec<(String, String, i64, i64, Option<String>)>) -> Vec<Parsed> {
             .flatten()
             .collect()
     })
+}
+
+/// A stored row as tags, or `None` when it does not parse or comes from before tracks carried
+/// moods. Every row this build writes holds `"moods":[`, since serde writes json without
+/// spaces and a quote inside a string is escaped, so only the key itself can spell it.
+fn tagged(track: &str) -> Option<Tagged> {
+    if !track.contains("\"moods\":[") {
+        return None;
+    }
+    serde_json::from_str(track).ok()
 }
 
 fn parent(path: &Path) -> &Path {

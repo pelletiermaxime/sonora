@@ -5,17 +5,18 @@ use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, Interactivity, MouseButton,
     MouseDownEvent, Pixels, SharedString, Stateful, StyleRefinement, Window, div, px, relative,
-    svg,
+    rems, svg,
 };
 
 use crate::artwork::cover_palette;
 use crate::artwork::{Artwork, Avatar};
 use crate::button::Button;
 use crate::glass::{GLASS_BLUR, blurring};
-use crate::label::Tails as _;
-use crate::metrics::{LEADING, Text, snapped};
+use crate::label::{TAILS, Tails as _};
+use crate::metrics::{Text, snapped};
 use crate::motion::{PRESS_SCALE, PRESS_SCALE_CARD, glow_fill, glowing, pressing, solid_fill};
 use crate::skeleton::Skeleton;
+use crate::table::STACKED_LEADING;
 use crate::theme::ActiveTheme as _;
 use crate::tooltip::{Perch, Tipped as _};
 use crate::{Badge, Sparkle};
@@ -30,7 +31,8 @@ const PLAY_INSET: Pixels = px(8.);
 const PLAY_FILL: f32 = 0.55;
 const SCRIM_RATIO: f32 = 0.45;
 const SCRIM_MIN: Pixels = px(14.);
-const TIGHT: Pixels = px(2.);
+/// The room between a card's title and its caption in rems, the `gap_1p5` of a track row.
+const TEXT_GAP: f32 = 0.375;
 
 pub const CARD_GROUP: &str = "card";
 
@@ -76,6 +78,8 @@ pub struct Card {
     hint: bool,
     underline: bool,
     playing: bool,
+    /// Whether the play control stops rather than pauses, as it does for a live broadcast.
+    stops: bool,
     chosen: bool,
     tucked: bool,
     glance: bool,
@@ -123,6 +127,7 @@ impl Card {
             hint: false,
             underline: false,
             playing: false,
+            stops: false,
             chosen: false,
             tucked: false,
             glance: false,
@@ -153,12 +158,13 @@ impl Card {
     pub fn tile_height(art: Pixels, window: &Window, cx: &App) -> Pixels {
         let theme = *cx.theme();
         let rem = window.rem_size();
-        let line = |step: Text| px((theme.text(step) / px(1.) * LEADING).round());
+        let line = |step: Text| px((theme.text(step) / px(1.) * STACKED_LEADING).round());
 
         // The cover is added unsnapped, so a cover that grows smoothly grows the tile with it
-        // instead of in whole steps that move every row under it.
+        // instead of in whole steps that move every row under it. The tails of the last line
+        // hang below its tight line box, so the tile keeps room for them.
         art + snapped(
-            rem * 0.5 + line(Text::Body) + TIGHT + line(Text::Small),
+            rem * (0.5 + TEXT_GAP + TAILS.0) + line(Text::Body) + line(Text::Small),
             window,
         )
     }
@@ -177,6 +183,13 @@ impl Card {
     ) -> Self {
         self.play = Some(Box::new(handler));
         self.playing = playing;
+        self
+    }
+
+    /// Makes the play control stop what plays rather than pause it, for a live broadcast that
+    /// cannot be picked up where it was left.
+    pub fn stops(mut self) -> Self {
+        self.stops = true;
         self
     }
 
@@ -416,6 +429,7 @@ impl RenderOnce for Card {
             hint,
             underline,
             playing,
+            stops,
             chosen,
             tucked,
             glance,
@@ -479,13 +493,10 @@ impl RenderOnce for Card {
         let leading = match play {
             None => leading,
             Some(play) => {
-                let glyph = match playing {
-                    true => "icons/pause-filled.svg",
-                    false => "icons/play-filled.svg",
-                };
-                let hint = match playing {
-                    true => "play-pause",
-                    false => "common-play",
+                let (glyph, hint) = match (playing, stops) {
+                    (true, true) => ("icons/stop-filled.svg", "play-stop"),
+                    (true, false) => ("icons/pause-filled.svg", "play-pause"),
+                    (false, _) => ("icons/play-filled.svg", "common-play"),
                 };
                 let control = match tile {
                     Some(_) => {
@@ -746,7 +757,8 @@ impl RenderOnce for Card {
                     .flex_1()
                     .min_w_0()
                     .overflow_hidden()
-                    .line_height(relative(LEADING))
+                    .tails()
+                    .line_height(relative(STACKED_LEADING))
                     .when(tile.is_some(), |this| this.w_full().flex_none())
                     .when(glance, |this| this.hidden())
                     .when_else(
@@ -757,7 +769,7 @@ impl RenderOnce for Card {
                                 .child(Skeleton::new().w(BAR_META.0).h(BAR_META.1))
                         },
                         |this| match eyebrow {
-                            None => this.gap(TIGHT).child(heading).children(caption),
+                            None => this.gap(rems(TEXT_GAP)).child(heading).children(caption),
                             Some(eyebrow) => this
                                 .when(tile.is_some(), |this| this.gap_1())
                                 .child(
@@ -772,7 +784,7 @@ impl RenderOnce for Card {
                                         .flex()
                                         .flex_col()
                                         .min_w_0()
-                                        .gap(TIGHT)
+                                        .gap(rems(TEXT_GAP))
                                         .child(heading)
                                         .children(caption),
                                 ),

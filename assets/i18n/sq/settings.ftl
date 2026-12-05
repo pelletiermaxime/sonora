@@ -413,7 +413,7 @@ settings-lyrics-for-local-files-detail = Përdor metadatat e skedarëve lokalë 
 settings-artwork-for-local-files = Kopertina për skedarët lokalë
 settings-artwork-for-local-files-detail = Përdor metadatat e skedarëve lokalë për të gjetur një kopertinë në Deezer për statusin tënd Discord
 settings-discord-upload-covers = Ngarko kopertinat
-settings-discord-upload-covers-detail = Ngarko kopertinën nga serveri yt ose skedarët lokalë në uguu.se për 3 orë, që statusi yt të tregojë pikërisht atë figurë dhe jo një të gjetur në internet
+settings-discord-upload-covers-detail = Ngarko kopertinën nga serveri yt ose skedarët lokalë në covers.sonorahq.org për 3 orë, që statusi yt të tregojë pikërisht atë figurë dhe jo një të gjetur në internet
 settings-karaoke-lyrics = Karaoke
 settings-karaoke-lyrics-detail = Thekso tekstet fjalë për fjalë kur koha është e disponueshme
 settings-blur-lyrics = Mjegullo rreshtat joaktivë
@@ -443,8 +443,7 @@ settings-lyrics-provider-jellyfin = Jellyfin
 settings-lyrics-provider-plex = Plex
 settings-lyrics-provider-spotify = Spotify
 settings-lyrics-provider-youtube = YouTube Music
-settings-lyrics-provider-apple-music = Apple Music
-settings-lyrics-provider-musixmatch = Musixmatch
+settings-lyrics-provider-lrc-red = lrc.red
 settings-lyrics-provider-lrclib = LRCLIB
 settings-lyrics-provider-kugou = Kugou
 settings-lyrics-provider-netease = NetEase
@@ -522,7 +521,7 @@ settings-team = Ekipi
 settings-role-lead-maintainer = Mirëmbajtës kryesor
 settings-role-maintainer = Mirëmbajtës
 settings-role-contributor = Kontribues
-settings-notice = Copyright © 2026 Sonora Contributors. Sonora vjen pa asnjë garanci. Është softuer i lirë, dhe mund ta rishpërndash sipas kushteve të GNU General Public License version 3 ose më vonë. Sonora është jozyrtare dhe nuk është e lidhur me Spotify AB.
+settings-notice = Copyright © 2026 Sonora Contributors. Sonora vjen pa asnjë garanci. Është softuer i lirë, dhe mund ta rishpërndash sipas kushteve të GNU General Public License version 3 ose më vonë. Sonora është një klient jozyrtar.
 
 # themes
 theme-system = Sistemi

@@ -1,13 +1,16 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read as _;
+use std::fmt::Write as _;
+use std::fs::Metadata;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 use music::progress;
-use music::{Album, ReleaseType, SavedArtist, ScanReport, Track};
+use music::{Album, ReleaseType, SavedArtist, ScanDepth, ScanReport, Track, TrackId};
 
 use super::index::{Changes, Index, Remembered};
+use super::remote;
 use super::wire::{self, Tagged};
 
 const SEPARATORS: [char; 8] = ['-', '–', '—', '.', '_', '·', ':', ' '];
@@ -16,6 +19,11 @@ const SEPARATORS: [char; 8] = ['-', '–', '—', '.', '_', '·', ':', ' '];
 const MAX_READERS: usize = 8;
 /// Working buffer for exact file fingerprints, independent of the size of a music file.
 const HASH_BUFFER: usize = 64 * 1024;
+/// How much a fingerprint reads at each of the start, the middle and the end of a file.
+const SAMPLE: u64 = 64 * 1024;
+/// Opens a fingerprint taken from samples, so it is never mistaken for a whole-file hash that an
+/// older index holds.
+const SAMPLED: &str = "sampled:";
 
 const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "flac", "m4a", "mp4", "aac", "ogg", "oga", "opus", "wav", "aiff", "aif", "aifc", "wv",
@@ -79,40 +87,49 @@ pub(super) struct Look {
 /// folder's time, so a folder that has not been touched is listed from memory and the files in
 /// it are never opened. A folder's time moves when an entry is added, removed or renamed, so an
 /// edit in place hides from it: Sonora's own tag editor drops the file it wrote from the index,
-/// and the Rescan button drops every folder, which is what makes it thorough.
+/// and a `Changed` scan trusts no folder, which is what makes it thorough.
 #[cfg(test)]
 pub fn scan(roots: &[PathBuf], cache_dir: &Path, index: &Index) -> Scanned {
     let _scan = index.scanning();
-    scan_running(roots, cache_dir, index, progress::start())
+    scan_running(roots, cache_dir, index, progress::start(), ScanDepth::Quick)
 }
 
 /// Runs only the worker reserved by the current folder request and serializes index commits.
+/// A `Refresh` settles into `Changed` or `Quick` here, by whether any root is on network storage.
 pub fn reserved(
     roots: &[PathBuf],
     cache_dir: &Path,
     index: &Index,
     ticket: progress::Ticket,
-    thorough: bool,
+    depth: ScanDepth,
 ) -> Option<Scanned> {
     let _scan = index.scanning();
     let progress = progress::begin(ticket)?;
-    if thorough {
-        index.distrust();
-    }
-    let scanned = scan_running(roots, cache_dir, index, progress);
+    let depth = match depth {
+        ScanDepth::Refresh if remote::any(roots) => ScanDepth::Quick,
+        ScanDepth::Refresh => ScanDepth::Changed,
+        depth => depth,
+    };
+    let scanned = scan_running(roots, cache_dir, index, progress, depth);
     ticket.live().then_some(scanned)
 }
 
 /// Walks and commits under the index's scan lock; cancellation never applies a partial catalogue.
+/// `depth` is already settled, so a `Refresh` here counts as `Quick`.
 fn scan_running(
     roots: &[PathBuf],
     cache_dir: &Path,
     index: &Index,
     progress: progress::Scan,
+    depth: ScanDepth,
 ) -> Scanned {
     let started = std::time::Instant::now();
     let mut scanned = Scanned::default();
-    let remembered = index.load();
+    let mut remembered = index.load();
+    if depth >= ScanDepth::Changed {
+        remembered.distrust();
+    }
+    let reread = depth == ScanDepth::Full;
 
     let mut files = Vec::new();
     let mut folders = Vec::new();
@@ -146,7 +163,15 @@ fn scan_running(
     }
 
     let issues = Mutex::new(Vec::new());
-    let mut readings = read_tags(&files, &remembered, roots, cache_dir, &progress, &issues);
+    let mut readings = read_tags(
+        &files,
+        &remembered,
+        roots,
+        cache_dir,
+        &progress,
+        &issues,
+        reread,
+    );
     for (path, known) in remembered.files.iter().filter(|(path, _)| failed(path)) {
         let mut tagged = known.tagged.clone();
         tagged.track.playable = false;
@@ -179,10 +204,10 @@ fn scan_running(
         return scanned;
     }
 
-    scanned.report.moved = moved_files(&remembered, &readings, &reached);
-    let by_id: HashMap<&str, &Track> = readings
+    scanned.report.moved = moved_files(&remembered, &readings, &reached, &progress);
+    let by_id: HashMap<&TrackId, &Track> = readings
         .iter()
-        .filter_map(|reading| Some((reading.tagged.track.id.as_deref()?, &reading.tagged.track)))
+        .filter_map(|reading| Some((reading.tagged.track.id.as_ref()?, &reading.tagged.track)))
         .collect();
     let existing_albums: HashSet<&str> = readings
         .iter()
@@ -192,7 +217,8 @@ fn scan_running(
     for (from_track, to_track) in &scanned.report.moved {
         let previous =
             wire::path_from_track_id(from_track).and_then(|path| remembered.files.get(path));
-        if let (Some(previous), Some(current)) = (previous, by_id.get(to_track.as_str()))
+        if let (Some(previous), Some(current)) =
+            (previous, by_id.get(&TrackId::from(to_track.as_str())))
             && let (Some(from), Some(to)) = (&previous.tagged.track.album_id, &current.album_id)
             && from != to
             && !existing_albums.contains(from.as_str())
@@ -236,6 +262,19 @@ fn scan_running(
         Ok(()) => {
             index.save(&changes);
             index.retry(&failed_files);
+            // a cover only stops being used when a file changed or left
+            if !changes.is_empty() {
+                let elsewhere = remembered
+                    .files
+                    .iter()
+                    .filter(|(path, _)| !reached.iter().any(|root| path.starts_with(root)))
+                    .filter_map(|(_, known)| known.tagged.track.cover.as_deref());
+                let held = scanned
+                    .tracks
+                    .iter()
+                    .filter_map(|track| track.cover.as_deref());
+                wire::forget_unused_covers(cache_dir, held.chain(elsewhere));
+            }
         }
         Err(error) => scanned
             .report
@@ -258,8 +297,9 @@ fn scan_running(
     scanned
 }
 
-/// Reads the tags of every file the index does not already hold. Each one is a file open and a
-/// tag parse, as much waiting on the disk as parsing, which is why it is spread over threads.
+/// Reads the tags of every file the index does not already hold, or of every file with `reread`.
+/// Each one is a file open and a tag parse, as much waiting on the disk as parsing, which is why
+/// it is spread over threads.
 fn read_tags(
     files: &[Found],
     remembered: &Remembered,
@@ -267,9 +307,10 @@ fn read_tags(
     cache_dir: &Path,
     progress: &progress::Scan,
     issues: &Mutex<Vec<(PathBuf, String)>>,
+    reread: bool,
 ) -> Vec<Reading> {
     spread(files, progress, |found| {
-        let mut reading = match found.known {
+        let mut reading = match found.known && !reread {
             true => remembered.files.get(&found.path).map(|known| Reading {
                 path: found.path.clone(),
                 mtime: found.mtime,
@@ -277,12 +318,21 @@ fn read_tags(
                 tagged: known.tagged.clone(),
                 fresh: false,
             }),
-            false => read_one(&found.path, roots, cache_dir).map(|tagged| Reading {
-                path: found.path.clone(),
-                mtime: found.mtime,
-                size: found.size,
-                tagged,
-                fresh: true,
+            false => read_one(&found.path, roots, cache_dir).map(|mut tagged| {
+                // The fingerprint reads the file's contents, so an unchanged file keeps its own.
+                if found.known {
+                    tagged.fingerprint = remembered
+                        .files
+                        .get(&found.path)
+                        .and_then(|known| known.tagged.fingerprint.clone());
+                }
+                Reading {
+                    path: found.path.clone(),
+                    mtime: found.mtime,
+                    size: found.size,
+                    tagged,
+                    fresh: true,
+                }
             }),
         };
         if reading.is_none() {
@@ -309,7 +359,7 @@ fn read_tags(
             && reading.tagged.fingerprint.is_none()
             && reading.tagged.track.playable
         {
-            match fingerprint(&reading.path, progress) {
+            match fingerprint(&reading.path) {
                 Ok(hash) => {
                     reading.tagged.fingerprint = Some(hash);
                     reading.fresh = true;
@@ -396,7 +446,7 @@ where
 /// Settles every folder's album art and, for a folder named after an artist, its portrait. A
 /// folder the index was trusted for answers from the index. The rest answer from the images the
 /// walk saw while listing them, so this touches no disk. A folder matching no artist is recorded
-/// without a portrait, so a folder that only becomes an artist's later needs a thorough Rescan.
+/// without a portrait, so a folder that only becomes an artist's later needs a `Changed` scan.
 fn look_at_folders(
     folders: &[Folder],
     remembered: &Remembered,
@@ -541,8 +591,8 @@ fn group_albums(parsed: &[Tagged], looks: &[Look]) -> Vec<Album> {
             // as `CD1` standing for the album folder above it.
             let folder_cover = tracks[0]
                 .id
-                .as_deref()
-                .and_then(wire::path_from_track_id)
+                .as_ref()
+                .and_then(TrackId::local)
                 .and_then(|path| art.get(wire::album_folder(path)))
                 .map(|cover| (*cover).clone());
 
@@ -569,8 +619,8 @@ fn album_year(indices: &[usize], parsed: &[Tagged]) -> i32 {
             parsed[indices[0]]
                 .track
                 .id
-                .as_deref()
-                .and_then(wire::path_from_track_id)
+                .as_ref()
+                .and_then(TrackId::local)
                 .and_then(Path::parent)
                 .and_then(|dir| dated(&folder_name(dir)).1)
         })
@@ -600,6 +650,16 @@ fn group_artists(
         }
     }
 
+    // The first album that credits each artist, found in one pass rather than once per artist.
+    let mut credited: HashMap<&str, &Album> = HashMap::new();
+    for album in albums {
+        for artist in &album.artist_refs {
+            if let Some(id) = artist.id.as_deref() {
+                credited.entry(id).or_insert(album);
+            }
+        }
+    }
+
     order
         .into_iter()
         .filter_map(|id| {
@@ -612,17 +672,7 @@ fn group_artists(
             let cover = portraits
                 .get(&id)
                 .cloned()
-                .or_else(|| {
-                    albums
-                        .iter()
-                        .find(|album| {
-                            album
-                                .artist_refs
-                                .iter()
-                                .any(|album_ref| album_ref.id.as_deref() == Some(id.as_str()))
-                        })
-                        .and_then(|album| album.cover.clone())
-                })
+                .or_else(|| credited.get(id.as_str())?.cover.clone())
                 .or_else(|| indices.iter().find_map(|&i| parsed[i].track.cover.clone()));
             Some(SavedArtist {
                 id,
@@ -637,10 +687,8 @@ fn group_artists(
         .collect()
 }
 
-/// One pass over a folder tree, collecting the audio files to read and the folders to look for
-/// portraits in. A folder whose time matches the index is listed from memory: no listing of it,
-/// and no stat for any file in it but one whose stored row no longer parses. Children come out
-/// sorted either way, so the library holds the same order whichever path a folder took.
+/// Collects audio files and portrait folders in sorted order. The index supplies the listing
+/// for an unchanged folder, and only files with unreadable index rows need a stat in that folder.
 fn walk(
     dir: &Path,
     remembered: &Remembered,
@@ -649,24 +697,31 @@ fn walk(
     progress: &progress::Scan,
     unavailable: &mut Vec<(PathBuf, String)>,
 ) {
-    let Some((mtime, _)) = stat(dir) else {
+    let Some(mtime) = std::fs::metadata(dir)
+        .ok()
+        .and_then(|info| folder_stamp(&info))
+    else {
         unavailable.push((
             dir.to_path_buf(),
             format!("cannot access folder {}", dir.display()),
         ));
         return;
     };
-    let listing = match std::fs::read_dir(dir) {
-        Ok(listing) => listing,
-        Err(error) => {
-            unavailable.push((
-                dir.to_path_buf(),
-                format!("cannot read folder {}: {error}", dir.display()),
-            ));
-            return;
-        }
-    };
+    // A folder the index still holds as it is gets listed from memory, so it is never opened.
     let known = remembered.unchanged(dir, mtime);
+    let listing = match known {
+        true => None,
+        false => match std::fs::read_dir(dir) {
+            Ok(listing) => Some(listing),
+            Err(error) => {
+                unavailable.push((
+                    dir.to_path_buf(),
+                    format!("cannot read folder {}: {error}", dir.display()),
+                ));
+                return;
+            }
+        },
+    };
     let at = folders.len();
     folders.push(Folder {
         path: dir.to_path_buf(),
@@ -675,8 +730,8 @@ fn walk(
         images: Vec::new(),
     });
 
-    match known {
-        true => {
+    match listing {
+        None => {
             let Some(children) = remembered.children(dir) else {
                 return;
             };
@@ -716,7 +771,7 @@ fn walk(
                 walk(child, remembered, files, folders, progress, unavailable);
             }
         }
-        false => {
+        Some(listing) => {
             let read = match listing.collect::<Result<Vec<_>, _>>() {
                 Ok(read) => read,
                 Err(error) => {
@@ -775,7 +830,7 @@ fn walk(
 /// Whether a listed entry is a folder, without a stat where the listing already said so. A
 /// share charges for every stat, and a big library has one entry per track; a symlink is the one
 /// case that still has to be followed to find out.
-fn is_folder(entry: &std::fs::DirEntry, path: &Path) -> bool {
+pub(super) fn is_folder(entry: &std::fs::DirEntry, path: &Path) -> bool {
     match entry.file_type() {
         Ok(kind) if !kind.is_symlink() => kind.is_dir(),
         _ => path.is_dir(),
@@ -786,13 +841,34 @@ fn is_folder(entry: &std::fs::DirEntry, path: &Path) -> bool {
 /// an immediate rescan notice a rename or edit made in the same second as the preceding scan.
 fn stat(path: &Path) -> Option<(i64, u64)> {
     let metadata = std::fs::metadata(path).ok()?;
+    Some((modified(&metadata)?, metadata.len()))
+}
+
+fn modified(metadata: &Metadata) -> Option<i64> {
     let mtime = metadata
         .modified()
         .ok()?
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some((i64::try_from(mtime).ok()?, metadata.len()))
+    i64::try_from(mtime).ok()
+}
+
+/// Detects Unix permission changes using the same metadata read that checks the folder.
+#[cfg(unix)]
+fn folder_stamp(metadata: &Metadata) -> Option<i64> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    metadata
+        .ctime()
+        .checked_mul(1_000_000_000)?
+        .checked_add(metadata.ctime_nsec())
+}
+
+/// Uses the directory modification time on platforms without a metadata change time.
+#[cfg(not(unix))]
+fn folder_stamp(metadata: &Metadata) -> Option<i64> {
+    modified(metadata)
 }
 
 fn dated(name: &str) -> (String, Option<i32>) {
@@ -863,7 +939,9 @@ fn folder_name(dir: &Path) -> String {
         .unwrap_or_else(|| dir.display().to_string())
 }
 
-fn is_audio_file(path: &Path) -> bool {
+/// Whether the walk takes this file as music. A macOS resource fork beside a real file carries
+/// the same extension and none of its audio, so it never counts.
+pub(super) fn is_audio_file(path: &Path) -> bool {
     if path
         .file_name()
         .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
@@ -878,8 +956,41 @@ fn is_audio_file(path: &Path) -> bool {
         })
 }
 
-/// Hashes exact file contents; names and directories do not affect move matching.
-fn fingerprint(path: &Path, progress: &progress::Scan) -> std::io::Result<String> {
+/// Hashes the file length and 64 KiB each from the start, middle and end to match moves.
+/// Files up to three samples long are hashed whole.
+fn fingerprint(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(&length.to_le_bytes());
+    let mut buffer = [0u8; SAMPLE as usize];
+    let spans = match length <= 3 * SAMPLE {
+        true => vec![(0, length)],
+        false => vec![
+            (0, SAMPLE),
+            (length / 2 - SAMPLE / 2, SAMPLE),
+            (length - SAMPLE, SAMPLE),
+        ],
+    };
+    for (start, span) in spans {
+        file.seek(SeekFrom::Start(start))?;
+        let mut left = span;
+        while left > 0 {
+            let wanted = SAMPLE.min(left) as usize;
+            let read = file.read(&mut buffer[..wanted])?;
+            if read == 0 {
+                break;
+            }
+            digest.update(&buffer[..read]);
+            left -= read as u64;
+        }
+    }
+    Ok(hex(SAMPLED, digest.finish().as_ref()))
+}
+
+/// Hashes a whole file, the way an index from before sampled fingerprints recorded it. Only a
+/// new file as long as a missing one with such a fingerprint is read for this.
+fn whole_fingerprint(path: &Path, progress: &progress::Scan) -> std::io::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = [0u8; HASH_BUFFER];
@@ -893,37 +1004,56 @@ fn fingerprint(path: &Path, progress: &progress::Scan) -> std::io::Result<String
         }
         digest.update(&buffer[..read]);
     }
-    Ok(digest
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex("", digest.finish().as_ref()))
 }
 
-/// Matches a missing indexed file only to one new, byte-identical file in the scanned roots.
+/// `bytes` in lowercase hex after `prefix`, written into one string.
+fn hex(prefix: &str, bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(prefix.len() + bytes.len() * 2);
+    text.push_str(prefix);
+    for byte in bytes {
+        write!(text, "{byte:02x}").ok();
+    }
+    text
+}
+
+/// Matches a missing indexed file only to one new file with the same fingerprint in the scanned
+/// roots. A missing file an older index fingerprinted whole is matched by a whole-file hash of the
+/// new files exactly as long as it, so moves are still found across the change of fingerprint.
 fn moved_files(
     remembered: &Remembered,
     readings: &[Reading],
     roots: &[PathBuf],
+    progress: &progress::Scan,
 ) -> Vec<(String, String)> {
     let here: HashSet<&Path> = readings
         .iter()
         .map(|reading| reading.path.as_path())
         .collect();
     let mut old: HashMap<&str, Vec<&Path>> = HashMap::new();
+    let mut whole: HashSet<u64> = HashSet::new();
     for (path, known) in &remembered.files {
         if !here.contains(path.as_path())
             && roots.iter().any(|root| path.starts_with(root))
             && let Some(hash) = known.tagged.fingerprint.as_deref()
         {
+            if !hash.starts_with(SAMPLED) {
+                whole.insert(known.size);
+            }
             old.entry(hash).or_default().push(path);
         }
     }
-    let mut new: HashMap<&str, Vec<&Path>> = HashMap::new();
+    let mut new: HashMap<String, Vec<&Path>> = HashMap::new();
     for reading in readings {
-        if !remembered.files.contains_key(&reading.path)
-            && let Some(hash) = reading.tagged.fingerprint.as_deref()
+        if remembered.files.contains_key(&reading.path) {
+            continue;
+        }
+        let Some(hash) = &reading.tagged.fingerprint else {
+            continue;
+        };
+        new.entry(hash.clone()).or_default().push(&reading.path);
+        if whole.contains(&reading.size)
+            && let Ok(hash) = whole_fingerprint(&reading.path, progress)
         {
             new.entry(hash).or_default().push(&reading.path);
         }
@@ -931,8 +1061,12 @@ fn moved_files(
     old.into_iter()
         .filter_map(|(hash, from)| {
             let to = new.get(hash)?;
-            (from.len() == 1 && to.len() == 1)
-                .then(|| (wire::track_id(from[0]), wire::track_id(to[0])))
+            (from.len() == 1 && to.len() == 1).then(|| {
+                (
+                    wire::track_id(from[0]).to_string(),
+                    wire::track_id(to[0]).to_string(),
+                )
+            })
         })
         .collect()
 }
@@ -1015,7 +1149,7 @@ mod tests {
             .unwrap();
         let remembered = index.load();
         assert!(remembered.files.contains_key(&sidecar));
-        assert!(remembered.unchanged(&dir, stat(&dir).unwrap().0));
+        assert!(remembered.unchanged(&dir, folder_stamp(&fs::metadata(&dir).unwrap()).unwrap()));
 
         let cached = scan(roots, &dir, &index);
         assert_eq!(cached.tracks.len(), 1);

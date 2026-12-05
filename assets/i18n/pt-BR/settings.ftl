@@ -413,7 +413,7 @@ settings-lyrics-for-local-files-detail = Usar os metadados dos arquivos locais p
 settings-artwork-for-local-files = Capas para arquivos locais
 settings-artwork-for-local-files-detail = Usar os metadados dos arquivos locais para buscar uma capa no Deezer para o seu status do Discord
 settings-discord-upload-covers = Enviar capas
-settings-discord-upload-covers-detail = Enviar a capa do seu servidor ou dos seus arquivos locais ao uguu.se por 3 horas para que o status mostre essa mesma imagem, em vez de uma encontrada na internet
+settings-discord-upload-covers-detail = Enviar a capa do seu servidor ou dos seus arquivos locais ao covers.sonorahq.org por 3 horas para que o status mostre essa mesma imagem, em vez de uma encontrada na internet
 settings-karaoke-lyrics = Karaokê
 settings-karaoke-lyrics-detail = Destacar letras palavra por palavra quando a sincronia estiver disponível
 settings-blur-lyrics = Desfocar linhas inativas
@@ -443,8 +443,7 @@ settings-lyrics-provider-jellyfin = Jellyfin
 settings-lyrics-provider-plex = Plex
 settings-lyrics-provider-spotify = Spotify
 settings-lyrics-provider-youtube = YouTube Music
-settings-lyrics-provider-apple-music = Apple Music
-settings-lyrics-provider-musixmatch = Musixmatch
+settings-lyrics-provider-lrc-red = lrc.red
 settings-lyrics-provider-lrclib = LRCLIB
 settings-lyrics-provider-kugou = Kugou
 settings-lyrics-provider-netease = NetEase
@@ -522,7 +521,7 @@ settings-team = Equipe
 settings-role-lead-maintainer = Mantenedor Principal
 settings-role-maintainer = Mantenedor
 settings-role-contributor = Contribuidor
-settings-notice = Copyright © 2026 Contribuidores do Sonora. O Sonora é distribuído com ABSOLUTAMENTE NENHUMA GARANTIA. É um software livre, e você pode redistribuí-lo sob os termos da GNU General Public License versão 3 ou posterior. O Sonora não é oficial e não é afiliado ao Spotify AB.
+settings-notice = Copyright © 2026 Contribuidores do Sonora. O Sonora é distribuído com ABSOLUTAMENTE NENHUMA GARANTIA. É um software livre, e você pode redistribuí-lo sob os termos da GNU General Public License versão 3 ou posterior. O Sonora é um cliente não oficial.
 
 # themes
 theme-system = Sistema

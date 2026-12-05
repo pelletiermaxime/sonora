@@ -413,7 +413,7 @@ settings-lyrics-for-local-files-detail = Usa metadatos de archivos locales para 
 settings-artwork-for-local-files = Portadas para archivos locales
 settings-artwork-for-local-files-detail = Usa los metadatos de los archivos locales para buscar una portada en Deezer para tu estado de Discord
 settings-discord-upload-covers = Subir las portadas
-settings-discord-upload-covers-detail = Sube la portada de tu servidor o de tus archivos locales a uguu.se durante 3 horas para que tu estado muestre esa imagen exacta, en lugar de una encontrada en internet
+settings-discord-upload-covers-detail = Sube la portada de tu servidor o de tus archivos locales a covers.sonorahq.org durante 3 horas para que tu estado muestre esa imagen exacta, en lugar de una encontrada en internet
 settings-karaoke-lyrics = Karaoke
 settings-karaoke-lyrics-detail = Resalta la letra palabra por palabra cuando hay sincronización disponible
 settings-blur-lyrics = Desenfocar las líneas inactivas
@@ -443,8 +443,7 @@ settings-lyrics-provider-jellyfin = Jellyfin
 settings-lyrics-provider-plex = Plex
 settings-lyrics-provider-spotify = Spotify
 settings-lyrics-provider-youtube = YouTube Music
-settings-lyrics-provider-apple-music = Apple Music
-settings-lyrics-provider-musixmatch = Musixmatch
+settings-lyrics-provider-lrc-red = lrc.red
 settings-lyrics-provider-lrclib = LRCLIB
 settings-lyrics-provider-kugou = Kugou
 settings-lyrics-provider-netease = NetEase
@@ -506,7 +505,10 @@ settings-choose-folder = Elegir carpeta…
 settings-add-folder = Añadir carpeta
 settings-remove-folder = Quitar carpeta
 settings-open-folder = Abrir la carpeta
+settings-update-metadata = Actualizar metadatos
+settings-update-metadata-tooltip = Actualiza solo las canciones cuya fecha de modificación ha cambiado
 settings-rescan = Volver a escanear
+settings-rescan-tooltip = Vuelve a escanear toda la biblioteca
 settings-scan-walking = Escaneando…
 settings-scan-done = Listo en { $seconds } s
 settings-version = Versión
@@ -518,11 +520,16 @@ settings-license = Licencia
 settings-license-detail = Licencia Pública General de GNU, versión 3 o posterior
 settings-source = Código fuente
 settings-source-detail = El código fuente correspondiente a esta compilación
-settings-team = Equipo
+settings-team = Hecho con ❤️ por
 settings-role-lead-maintainer = Responsable principal
 settings-role-maintainer = Responsable
 settings-role-contributor = Colaborador
-settings-notice = Copyright © 2026 Sonora Contributors. Sonora se distribuye sin ninguna garantía. Es software libre y puedes redistribuirlo según los términos de la Licencia Pública General de GNU, versión 3 o posterior. Sonora es un cliente no oficial y no está afiliado a Spotify AB.
+# Under the team, beside the faces of a few of them.
+settings-team-others = { $count ->
+    [one] y { $count } colaborador más
+   *[other] y { $count } colaboradores más
+}
+settings-notice = Copyright © 2026 Sonora Contributors. Sonora se distribuye sin ninguna garantía. Es software libre y puedes redistribuirlo según los términos de la Licencia Pública General de GNU, versión 3 o posterior. Sonora es un cliente no oficial.
 
 # themes
 theme-system = Sistema

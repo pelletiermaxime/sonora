@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use music::{
     Album, Artist, ArtistProfile, ArtistRef, PinTarget, PinTargetKind, Playlist, ReleaseType,
-    SavedArtist, Track, calendar,
+    SavedArtist, Track, TrackId, UpcomingRelease, calendar,
 };
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
@@ -180,12 +180,15 @@ pub struct Attributes<'a> {
     pub track_count: Leaf<'a>,
     pub is_single: Leaf<'a>,
     pub is_compilation: Leaf<'a>,
+    /// Whether an album is announced but not out yet, which Apple sends as a pre-release.
+    pub is_prerelease: Leaf<'a>,
     pub can_edit: Leaf<'a>,
     pub has_collaboration: Leaf<'a>,
     pub is_public: Leaf<'a>,
     /// Only whether it is there matters: every real genre has a parent.
     pub parent_id: Leaf<'a>,
     pub personal_rating: Leaf<'a>,
+    pub in_favorites: Leaf<'a>,
     /// What a recommendation group is, such as `recently-played`.
     pub kind: Leaf<'a>,
     #[serde(deserialize_with = "loose")]
@@ -321,6 +324,9 @@ pub struct Views<'a> {
     related_albums: Relation<'a>,
     #[serde(rename = "similar-artists", deserialize_with = "loose")]
     similar_artists: Relation<'a>,
+    /// The artist's newest release, which Apple puts here before it comes out too.
+    #[serde(rename = "latest-release", deserialize_with = "loose")]
+    latest_release: Relation<'a>,
 }
 
 /// The members of an object in the order Apple sent them, each read as `V`.
@@ -692,6 +698,7 @@ impl<'a> Views<'a> {
             "appears-on-albums" => &self.appears_on_albums,
             "related-albums" => &self.related_albums,
             "similar-artists" => &self.similar_artists,
+            "latest-release" => &self.latest_release,
             _ => return &[],
         };
         view.rows()
@@ -720,7 +727,7 @@ impl LibrarySongs {
     /// row already took the same catalog id.
     pub fn read(&self, value: &Resource, root: &str) -> Option<Track> {
         let mut track = library_song(value, root)?;
-        let (Some(id), Some(own)) = (track.id.as_deref(), value.id.as_str()) else {
+        let (Some(id), Some(own)) = (track.provider_id(), value.id.as_str()) else {
             return Some(track);
         };
         let streams_as_library = value
@@ -736,7 +743,7 @@ impl LibrarySongs {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(id.to_owned());
         if !first {
-            track.id = Some(own.to_owned());
+            track.id = Some(TrackId::Provider(own.to_owned()));
         }
         Some(track)
     }
@@ -799,6 +806,29 @@ fn number(field: &Leaf) -> u32 {
 pub fn artwork(attributes: &Attributes, size: u32) -> Option<String> {
     let template = attributes.artwork.url.as_str()?;
     Some(sized(template, size, size))
+}
+
+/// Chooses a smaller square size that still covers `edge` for a supported Apple Music image URL.
+/// Returns `None` if no smaller size applies and preserves any signature in the query.
+pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
+    let (host, _) = url.strip_prefix("https://")?.split_once('/')?;
+    if !host.ends_with(".mzstatic.com") {
+        return None;
+    }
+    let end = url.find('?').unwrap_or(url.len());
+    let start = url[..end].rfind('/')? + 1;
+    let (width, rest) = url[start..end].split_once('x')?;
+    let height = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let (height, tail) = rest.split_at(height);
+    if width != height || !tail.contains('.') || !width.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let side = music::cover::thumbnail_side(edge, width.parse().ok()?)?;
+    Some(format!(
+        "{}{side}x{side}{tail}{}",
+        &url[..start],
+        &url[end..]
+    ))
 }
 
 /// The first editorial picture of an artist that Apple sent, at no more than `BANNER` across
@@ -989,6 +1019,26 @@ pub fn album(value: &Resource) -> Option<Album> {
     })
 }
 
+/// When a pre-release album comes out, in Unix seconds, while that is still ahead. Apple gives
+/// only the day, and an album unlocks at midnight local time, so this is midnight of that day in
+/// the time zone of this computer.
+pub fn release_at(value: &Resource) -> Option<i64> {
+    let attributes = value.attributes.as_ref()?;
+    if attributes.is_prerelease.as_bool() != Some(true) {
+        return None;
+    }
+    music::ReleaseDate::parse(attributes.release_date.as_str()?)?.upcoming_midnight()
+}
+
+/// The artist's latest release while it is still a pre-release, for the artist page to count
+/// down to.
+fn upcoming(value: &Resource) -> Option<UpcomingRelease> {
+    Some(UpcomingRelease {
+        release_at: release_at(value)?,
+        album: album(value)?,
+    })
+}
+
 /// One library album, which opens through the catalog release it came from, found through its
 /// tracks when Apple dropped the album's own link, or its library id when not in the catalog.
 /// An album Apple says holds no songs and that has no catalog release is skipped. It is what
@@ -1052,7 +1102,10 @@ pub fn playlist(value: &Resource) -> Option<Playlist> {
         blend: false,
         public: true,
         cover: artwork(attributes, ART),
-        track_count: value.relationships.tracks.rows().len() as u32,
+        track_count: match number(&attributes.track_count) {
+            0 => value.relationships.tracks.rows().len() as u32,
+            count => count,
+        },
         modified_at: moment(attributes.last_modified_date.as_str()),
         read_only: false,
     })
@@ -1073,7 +1126,7 @@ pub fn library_playlist(value: &Resource, owner: &str) -> Option<Playlist> {
         blend: false,
         public: attributes.is_public.as_bool().unwrap_or(false),
         cover: artwork(attributes, ART),
-        track_count: 0,
+        track_count: number(&attributes.track_count),
         modified_at: moment(attributes.last_modified_date.as_str())
             .or_else(|| moment(attributes.date_added.as_str())),
         read_only: false,
@@ -1085,11 +1138,13 @@ pub fn library_playlist(value: &Resource, owner: &str) -> Option<Playlist> {
 pub fn saved_artist(value: &Resource) -> Option<SavedArtist> {
     match catalog(value) {
         Some(found) => {
-            let attributes = found.attributes.as_ref()?;
+            let attributes = found.attributes.as_ref();
             Some(SavedArtist {
                 id: found.id.as_str()?.to_owned(),
-                name: text(&attributes.name).or_else(|| text(&value.attributes.as_ref()?.name))?,
-                cover: artwork(attributes, ART),
+                name: attributes
+                    .and_then(|attributes| text(&attributes.name))
+                    .or_else(|| text(&value.attributes.as_ref()?.name))?,
+                cover: attributes.and_then(|attributes| artwork(attributes, ART)),
                 added_at: value
                     .attributes
                     .as_ref()
@@ -1116,6 +1171,7 @@ pub fn artist(value: &Resource, root: &str) -> Option<Artist> {
     Some(Artist {
         name: text(&attributes.name)?,
         cover_large: artwork(attributes, HERO),
+        upcoming_release: view(value, "latest-release").first().and_then(upcoming),
         banner: banner(attributes),
         biography: text(&notes.text)
             .or_else(|| text(&notes.standard))
@@ -1165,6 +1221,7 @@ pub fn library_artist_page(value: &Resource, root: &str) -> Option<Artist> {
     Some(Artist {
         name: text(&attributes.name)?,
         cover_large,
+        upcoming_release: None,
         banner: banner(attributes),
         biography: None,
         monthly_listeners: None,
@@ -1349,7 +1406,7 @@ fn song_as(value: &Resource, id: String, root: &str) -> Option<Track> {
     value.id.as_str()?;
     let attributes = value.attributes.as_ref()?;
     Some(Track {
-        id: Some(id),
+        id: Some(TrackId::Provider(id)),
         name: text(&attributes.name)?,
         // Without play parameters a song is listed but not streamable here.
         playable: attributes.play_params.is_some(),
@@ -1486,7 +1543,7 @@ mod tests {
     #[test]
     fn reads_a_catalog_song() {
         let track = song(&read(&catalog_song()), "Music").unwrap();
-        assert_eq!(track.id.as_deref(), Some("1440857781"));
+        assert_eq!(track.provider_id(), Some("1440857781"));
         assert_eq!(track.name, "Blue Monday");
         assert_eq!(track.album_id.as_deref(), Some("888"));
         assert_eq!(track.duration, Duration::from_millis(447_000));
@@ -1525,7 +1582,7 @@ mod tests {
             }
         });
         let track = library_song(&read(&row), "Music").unwrap();
-        assert_eq!(track.id.as_deref(), Some("1440857781"));
+        assert_eq!(track.provider_id(), Some("1440857781"));
         assert_eq!(track.added_at, Some(1_739_441_080));
     }
 
@@ -1540,7 +1597,7 @@ mod tests {
             }
         });
         let track = library_song(&read(&row), "Music").unwrap();
-        assert_eq!(track.id.as_deref(), Some("i.abc123"));
+        assert_eq!(track.provider_id(), Some("i.abc123"));
         assert!(track.playable);
     }
 
@@ -1631,6 +1688,21 @@ mod tests {
             artist.cover_large.as_deref(),
             Some("https://is1.mzstatic.com/a/1200x1200bb.jpg")
         );
+
+        let favorite = serde_json::json!({
+            "id": "r.abc",
+            "type": "library-artists",
+            "attributes": { "name": "Daft Punk", "inFavorites": true },
+            "relationships": { "catalog": { "data": [{ "id": "5468295", "type": "artists" }] } }
+        });
+        let favorite = read(&favorite);
+        assert_eq!(
+            favorite.attributes.as_ref().unwrap().in_favorites.as_bool(),
+            Some(true)
+        );
+        let artist = saved_artist(&favorite).unwrap();
+        assert_eq!(artist.id, "5468295");
+        assert_eq!(artist.name, "Daft Punk");
     }
 
     #[test]

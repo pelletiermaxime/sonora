@@ -6,6 +6,7 @@ use input::{
     OpenSettings, Refresh, ShowMembers, ToggleFullscreen, ToggleLyrics, TogglePowerbar,
     ToggleQueue, ToggleWindowFullscreen, ZoomWindow,
 };
+use music::features::Playcounts;
 use router::{Destination, NavigationEvent, back, forward, navigate};
 use state::{
     ArtistDetail, Detail, GenreDetails, Genres, HistoryState, Home, Io, Library, LibraryState,
@@ -23,14 +24,17 @@ use crate::chrome::{
     Busy, JamCode, JamInvite, JamJoin, PlayerBar, SessionCode, SessionJoin, ThemeInvite, TitleBar,
     TitleBarEvent, TitleBarOptions, ToastStack, Toolbar, Tooled,
 };
+use crate::screens::radio::RadioView;
 use crate::screens::search::SearchView;
 use crate::screens::settings::SettingsHeader;
 use crate::shared::ambient::{self, Ambient};
 use crate::shared::confirm::Confirm;
+use crate::shared::menus::CardMenu;
 use crate::shared::playlist_editor::PlaylistEditor;
 use crate::shared::powerbar::{Powerbar, PowerbarEvent};
 use crate::shared::smart_playlist::SmartPlaylistEditor;
 use crate::shared::soloist::SoloistSetup;
+use crate::shared::station_editor::StationEditor;
 use crate::shared::tag_editor::TagEditor;
 use crate::shared::tracks::{LIBRARY_COLUMNS, album_columns};
 use crate::shared::transport::{Backdrops, CoverAway, CoverFade, CoverRoom, ShellSwap};
@@ -39,7 +43,7 @@ use crate::shells::Shell;
 use crate::shells::workspace::Workspace;
 use crate::{
     Adaptive, ArtistView, DetailView, DiscoverView, EqualizerView, FullscreenView, GenreView,
-    HistoryView, HomeView, LibraryView, LoginView, SettingsView, SongView, UserView,
+    HistoryView, HomeView, LibraryView, LoginView, ReleasesView, SettingsView, SongView, UserView,
 };
 
 /// How much smaller than its size the fullscreen player starts as it opens, zooming up to fill
@@ -55,7 +59,9 @@ struct Screens {
     home: Entity<HomeView>,
     discover: Entity<DiscoverView>,
     history: Entity<HistoryView>,
+    releases: Entity<ReleasesView>,
     library: Entity<LibraryView>,
+    radio: Entity<RadioView>,
     artist: Option<Entity<ArtistView>>,
     artist_detail: Option<Entity<ArtistDetail>>,
     album: Option<Entity<DetailView>>,
@@ -90,6 +96,7 @@ struct Shells {
 struct Dialogs {
     playlist_editor: Entity<PlaylistEditor>,
     smart_playlist_editor: Entity<SmartPlaylistEditor>,
+    station_editor: Entity<StationEditor>,
     tag_editor: Entity<TagEditor>,
     confirm: Entity<Confirm>,
     widevine: Entity<WidevinePrompt>,
@@ -105,6 +112,7 @@ impl Dialogs {
         Self {
             playlist_editor: PlaylistEditor::entity(cx),
             smart_playlist_editor: SmartPlaylistEditor::entity(cx),
+            station_editor: StationEditor::entity(cx),
             tag_editor: TagEditor::entity(cx),
             confirm: Confirm::entity(cx),
             widevine: cx.new(WidevinePrompt::new),
@@ -116,10 +124,11 @@ impl Dialogs {
         }
     }
 
-    fn views(&self) -> [AnyView; 10] {
+    fn views(&self) -> [AnyView; 11] {
         [
             self.playlist_editor.clone().into(),
             self.smart_playlist_editor.clone().into(),
+            self.station_editor.clone().into(),
             self.tag_editor.clone().into(),
             self.confirm.clone().into(),
             self.widevine.clone().into(),
@@ -279,14 +288,24 @@ impl Root {
         let discover = cx.new(|cx| DiscoverView::new(metal, cx));
         let history = Sonora::global(cx).history.clone();
         let history = cx.new(|cx| HistoryView::new(history, playback.clone(), window, cx));
+        let releases = Sonora::global(cx).releases.clone();
+        let releases = cx.new(|cx| ReleasesView::new(releases, playback.clone(), cx));
+        let radio = cx.new(|cx| RadioView::new(playback.clone(), window, cx));
 
-        let queries = cx.new(|cx| {
-            Search::new(session.clone(), library.clone(), io.clone(), cx).with_column_previews()
-        });
-        let suggestions =
-            cx.new(|cx| Search::new(session.clone(), library.clone(), io.clone(), cx));
+        let stations = Sonora::global(cx).radio_stations.clone();
+        let searcher = |cx: &mut Context<Search>| {
+            Search::new(
+                session.clone(),
+                library.clone(),
+                stations.clone(),
+                io.clone(),
+                cx,
+            )
+        };
+        let queries = cx.new(|cx| searcher(cx).with_column_previews());
+        let suggestions = cx.new(searcher);
         // The quick search asks on its own, so typing in it leaves the search screen as it was.
-        let quick = cx.new(|cx| Search::new(session.clone(), library.clone(), io.clone(), cx));
+        let quick = cx.new(searcher);
         let powerbar = Powerbar::entity(quick, playback.clone(), cx);
         cx.subscribe(&powerbar, |this, _, event, cx| match event {
             PowerbarEvent::Search(query) => this.search_for(query, cx),
@@ -432,7 +451,9 @@ impl Root {
                 home,
                 discover,
                 history,
+                releases,
                 library: library_view,
+                radio,
                 artist: None,
                 artist_detail: None,
                 album: None,
@@ -509,7 +530,11 @@ impl Root {
         if let (Some(view), Some(detail)) = (&self.screens.album, &self.screens.album_detail) {
             return (view.clone(), detail.clone());
         }
-        let playcounts = self.session.read(cx).capabilities().playcounts;
+        let playcounts = self
+            .session
+            .read(cx)
+            .features_of(Shelf::Streaming)
+            .has::<Playcounts>();
         let detail = cx.new(|cx| {
             Detail::new(
                 self.session.clone(),
@@ -755,6 +780,14 @@ impl Root {
                 let history = Sonora::global(cx).history.clone();
                 Box::new(move |cx| matches!(history.read(cx).state(), HistoryState::Loading))
             }
+            Destination::Releases => {
+                let releases = Sonora::global(cx).releases.clone();
+                Box::new(move |cx| releases.read(cx).is_loading())
+            }
+            Destination::Radio => {
+                let radio = self.screens.radio.clone();
+                Box::new(move |cx| radio.read(cx).is_loading(cx))
+            }
             Destination::Library(_) => {
                 let session = Sonora::global(cx).session.clone();
                 let streaming = shelf(Shelf::Streaming);
@@ -802,10 +835,20 @@ impl Root {
                 let history = Sonora::global(cx).history.clone();
                 history.update(cx, |history, cx| history.reload(cx));
             }
-            Destination::Library(_) => library.update(cx, |library, cx| {
-                library.reload(Shelf::Streaming, cx);
-                library.reload(Shelf::Local, cx);
-            }),
+            Destination::Releases => {
+                let releases = Sonora::global(cx).releases.clone();
+                releases.update(cx, |releases, cx| releases.reload(cx));
+            }
+            Destination::Radio => self.screens.radio.update(cx, |radio, cx| radio.reload(cx)),
+            Destination::Library(_) => {
+                library.update(cx, |library, cx| {
+                    library.reload(Shelf::Streaming, cx);
+                    library.reload(Shelf::Local, cx);
+                });
+                self.screens
+                    .library
+                    .update(cx, |view, cx| view.reshuffle(cx));
+            }
             Destination::Album(id) => {
                 if let Some(detail) = self.screens.album_detail.clone() {
                     detail.update(cx, |detail, cx| detail.refresh(cx));
@@ -916,14 +959,20 @@ impl Root {
         }));
     }
 
-    /// The font the window is set in, built again only once a different font is chosen.
+    /// The font the window is set in, built again only once a different font is chosen or Persian
+    /// is turned on or off, since Persian swaps the bundled interface font.
     fn font(&mut self, cx: &App) -> Font {
         let chosen = Sonora::global(cx).settings.read(cx).font();
+        let persian = i18n::language() == i18n::Language::Persian;
+        let key = match persian {
+            true => format!("{chosen}:fa"),
+            false => chosen.to_owned(),
+        };
         match &self.font {
-            Some((name, font)) if name == chosen => font.clone(),
+            Some((name, font)) if *name == key => font.clone(),
             _ => {
-                let font = ui_font(chosen);
-                self.font = Some((chosen.to_owned(), font.clone()));
+                let font = ui_font(chosen, persian);
+                self.font = Some((key, font.clone()));
                 font
             }
         }
@@ -1030,6 +1079,9 @@ impl Root {
             self.shells
                 .fullscreen
                 .update(cx, |fullscreen, cx| fullscreen.set_shown(opening, cx));
+            if opening {
+                self.ambient.update(cx, |ambient, _| ambient.enter());
+            }
         }
         // Leaving settings is what clears the note about the last scan, so every move tells it.
         let settings = destination.in_settings();
@@ -1072,6 +1124,16 @@ impl Root {
                 history.update(cx, |history, cx| history.refresh(cx));
                 toolbar = Some(history.read(cx).toolbar());
                 history.into()
+            }
+            Destination::Releases => {
+                let releases = self.screens.releases.clone();
+                releases.update(cx, |releases, cx| releases.refresh(cx));
+                releases.into()
+            }
+            Destination::Radio => {
+                let radio = self.screens.radio.clone();
+                toolbar = Some(radio.read(cx).toolbar());
+                radio.into()
             }
             Destination::Library(tab) => {
                 self.screens
@@ -1135,6 +1197,12 @@ impl Root {
             }
         };
 
+        if let Some(toolbar) = toolbar
+            .as_ref()
+            .filter(|toolbar| self.toolbar.as_ref() != Some(toolbar))
+        {
+            toolbar.update(cx, |toolbar, cx| toolbar.rest(cx));
+        }
         self.toolbar = toolbar;
 
         self.shells.workspace.update(cx, |workspace, cx| {
@@ -1149,7 +1217,11 @@ const UI_FONT: &str = "Inter";
 /// the interface font.
 pub(crate) const HANGUL_FONT: &str = "Sonora Hangul";
 
-const SCRIPTS: [&str; 19] = [
+/// The embedded font that takes over from Inter while Persian is active. Persian text that falls
+/// back from Inter keeps Inter's line metrics and sits too low in buttons.
+const VAZIRMATN: &str = "Vazirmatn";
+
+const SCRIPTS: [&str; 20] = [
     HANGUL_FONT,
     "Source Han Sans",
     "Noto Sans CJK JP",
@@ -1157,6 +1229,7 @@ const SCRIPTS: [&str; 19] = [
     "Noto Sans CJK TC",
     "Noto Sans CJK KR",
     "Noto Sans Arabic",
+    VAZIRMATN,
     "Noto Sans Hebrew",
     "Noto Sans Thai",
     "Noto Sans Devanagari",
@@ -1171,11 +1244,14 @@ const SCRIPTS: [&str; 19] = [
     "Segoe UI Emoji",
 ];
 
-fn ui_font(chosen: &str) -> Font {
+fn ui_font(chosen: &str, persian: bool) -> Font {
     match chosen == SYSTEM_FONT {
         true => Font {
             fallbacks: Some(scripts(false).clone()),
-            ..font(UI_FONT)
+            ..font(match persian {
+                true => VAZIRMATN,
+                false => UI_FONT,
+            })
         },
         false => Font {
             fallbacks: Some(scripts(true).clone()),
@@ -1586,6 +1662,8 @@ impl Render for Root {
                     .h(floor)
                     .child(deferred(self.toasts.clone()).with_priority(TOAST_LAYER)),
             )
+            // Mounted over both shells, so a menu left open while they swap draws once.
+            .child(CardMenu::entity(cx))
             .children(self.dialogs.views())
             .child(self.jam_invite.clone())
             .child(self.theme_invite.clone())

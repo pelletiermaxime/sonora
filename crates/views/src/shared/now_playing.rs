@@ -5,13 +5,11 @@ use gpui::{
     div,
 };
 use i18n::t;
-use router::{Destination, Link, navigate};
+use router::{Destination, Link};
 use state::{Playback, QueuePosition};
-use ui::{
-    ActiveTheme as _, Badge, InlineLink, InlineLinks, Perch, Pinnable, Sparkle, Tails as _,
-    Tipped as _,
-};
+use ui::{ActiveTheme as _, Badge, Perch, Pinnable, Sparkle, Tails as _, Tipped as _};
 
+use crate::shared::cells;
 use crate::shared::pins::Pinned as _;
 use crate::shared::transport::like;
 
@@ -21,7 +19,8 @@ type OpenMenu<V> = fn(&mut V, Point<Pixels>, &mut Window, &mut Context<V>);
 /// The playing track's title and artist links with its explicit badge and heart, the way the
 /// player bar draws them beside its cover. A sparkle leads the title when smart shuffle
 /// recommended the song. The fullscreen player draws the same block where the
-/// bar has it, so the two read as one. `centered` keeps the title centred without moving the
+/// bar has it, so the two read as one. Its two lines are spaced like a track row's stacked title
+/// and artists. `centered` keeps the title centred without moving the
 /// heart into it, and a right click on the title calls `open_menu`.
 pub(crate) fn track_details<V: 'static>(
     track: Option<&music::Track>,
@@ -102,7 +101,7 @@ pub(crate) fn track_details<V: 'static>(
                     .items_center()
                     .gap_1()
                     .min_w_0()
-                    .min_h(theme.text(ui::Text::Body) * ui::LEADING)
+                    .min_h(theme.text(ui::Text::Body) * ui::STACKED_LEADING)
                     .when(recommended, |this| this.child(Sparkle::new()))
                     .child(title)
                     .child(
@@ -122,7 +121,7 @@ pub(crate) fn track_details<V: 'static>(
             .flex()
             .min_w_0()
             .items_center()
-            .h(theme.text(ui::Text::Body) * ui::LEADING)
+            .h(theme.text(ui::Text::Body) * ui::STACKED_LEADING)
             .gap_1()
             .when(recommended, |this| this.child(Sparkle::new()))
             .child(title)
@@ -131,29 +130,28 @@ pub(crate) fn track_details<V: 'static>(
     div()
         .flex()
         .flex_col()
-        .line_height(gpui::relative(ui::LEADING))
-        .gap(theme.metrics.pad / 2.)
+        .line_height(gpui::relative(ui::STACKED_LEADING))
+        .gap_1p5()
         .when(centered, |this| this.items_center())
         .justify_center()
         .flex_1()
         .min_w_0()
         .child(headline)
-        .when_some(track, |this, track| {
-            this.child(
-                InlineLinks::new(
-                    "now-playing-artist",
-                    track.artist_refs.iter().map(|artist| {
-                        InlineLink::new(artist.name.clone(), artist.id.clone().map(Into::into))
-                    }),
-                    track.artists.clone(),
-                    muted,
+        // A track with no artist, as a radio station is, keeps its title centred beside the cover
+        .when_some(
+            track.filter(|track| !track.artists.is_empty()),
+            |this, track| {
+                this.child(
+                    cells::artist_links(
+                        "now-playing-artist",
+                        track.artist_refs.clone(),
+                        track.artists.clone(),
+                        muted,
+                    )
+                    .text_size(artists)
+                    .when(centered, |this| this.justify_center())
+                    .truncate(),
                 )
-                .text_size(artists)
-                .when(centered, |this| this.justify_center())
-                .truncate()
-                .on_click(|id, cx| {
-                    navigate(Destination::Artist(id), cx);
-                }),
-            )
-        })
+            },
+        )
 }

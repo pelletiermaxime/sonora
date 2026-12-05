@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::OsStr;
 use std::hash::{Hash, Hasher};
+use std::io::{Read, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
@@ -12,7 +14,7 @@ use lofty::probe::Probe;
 use lofty::tag::{ItemKey, Tag};
 use music::{
     Album, ArtistRef, Credit, LOCAL_ALBUM_PREFIX, LOCAL_ARTIST_PREFIX, LOCAL_TRACK_PREFIX,
-    ReleaseType, Track,
+    ReleaseType, Track, TrackId,
 };
 use serde::{Deserialize, Serialize};
 use symphonia::core::codecs::CodecParameters;
@@ -20,8 +22,6 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::{MetadataContainer, MetadataOptions, StandardTag};
-
-use super::id3;
 
 const COVER_NAMES: &[&str] = &[
     "cover.jpg",
@@ -51,6 +51,13 @@ const ARTIST_NAMES: &[&str] = &[
 
 /// The cache folder that pictures taken out of tags are copied into, named by their hash.
 const EMBEDDED_COVERS: &str = "local-covers";
+/// How long a picture taken out of tags is kept after a file last took it out, before a scan may
+/// delete it for no file of the library holding it. A song opened from outside the library takes
+/// its cover out each time it opens, so the queue and history keep it for about this long.
+const UNUSED_COVERS: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// How old the mark on a kept picture is before taking it out again marks it anew, so the tracks
+/// of one album, all taken out in one scan, do not each write to it.
+const MARKED_AGAIN: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The credit of an album whose tracks name no album artist and share no artist either.
 const VARIOUS_ARTISTS: &str = "Various Artists";
@@ -74,8 +81,8 @@ fn is_playable(path: &Path) -> bool {
         })
 }
 
-pub fn track_id(path: &Path) -> String {
-    format!("{LOCAL_TRACK_PREFIX}{}", path.display())
+pub fn track_id(path: &Path) -> TrackId {
+    TrackId::Local(path.to_path_buf())
 }
 
 pub fn path_from_track_id(id: &str) -> Option<&Path> {
@@ -87,13 +94,20 @@ pub fn path_from_track_id(id: &str) -> Option<&Path> {
 /// frame (`WXXX` from gamerip tools is the one seen in the wild) that both `symphonia` and
 /// `lofty` refuse to parse, which otherwise makes the whole file fail to open for decoding.
 pub fn id3v2_end(path: &Path) -> u64 {
-    use std::io::Read;
-
     let Ok(mut file) = std::fs::File::open(path) else {
         return 0;
     };
+    id3v2_end_in(&mut file, path)
+}
+
+/// [`id3v2_end`] for a file already open, read from its start. It leaves the file anywhere, so a
+/// caller seeks before it reads on. `path` only names the file in the log.
+pub fn id3v2_end_in(file: &mut (impl Read + Seek), path: &Path) -> u64 {
     let mut header = [0u8; 10];
-    if file.read_exact(&mut header).is_err() || &header[0..3] != b"ID3" {
+    if file.seek(SeekFrom::Start(0)).is_err()
+        || file.read_exact(&mut header).is_err()
+        || &header[0..3] != b"ID3"
+    {
         return 0;
     }
 
@@ -115,14 +129,9 @@ pub fn id3v2_end(path: &Path) -> u64 {
 }
 
 /// True when the first MPEG frame past `skip` carries a Xing/Info VBR header whose declared
-/// frame count is `0` instead of omitted
-pub fn has_lying_xing_frame_count(path: &Path, skip: u64) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    if skip > 0 && file.seek(SeekFrom::Start(skip)).is_err() {
+/// frame count is `0` instead of omitted. It reads the open `file` and leaves it anywhere.
+pub fn has_lying_xing_frame_count(file: &mut (impl Read + Seek), skip: u64) -> bool {
+    if file.seek(SeekFrom::Start(skip)).is_err() {
         return false;
     }
 
@@ -505,19 +514,12 @@ pub fn track_from_file(
         duration = fb.duration;
     }
 
-    // Last resort: `lofty` failed to open the tag at all, which also means `probe_symphonia`'s
-    // own text-frame reading gave up on it (its id3v2-skip retry above only ever recovers
-    // duration, never metadata, since that retry starts past the whole tag on purpose). This
-    // hand-rolled reader skips a frame it doesn't understand by its declared size alone, so it
-    // can still recover the other, perfectly well-formed frames around it.
-    let lenient = tag.is_none().then(|| id3::read(path)).flatten();
-    let readable = tagged.is_some() || fallback.is_some() || lenient.is_some();
+    let readable = tagged.is_some() || fallback.is_some();
 
     let (inferred_title, inferred_artist) = infer_from_stem(&file_stem(path));
 
     let name = clean(tag.and_then(Accessor::title))
         .or_else(|| fallback.as_ref().and_then(|fb| fb.title.clone()))
-        .or_else(|| lenient.as_ref().and_then(|l| l.title.clone()))
         .or(inferred_title)
         .unwrap_or_else(|| file_stem(path));
 
@@ -525,7 +527,6 @@ pub fn track_from_file(
     let artist = (!artist_names.is_empty())
         .then(|| artist_names.join(", "))
         .or_else(|| fallback.as_ref().and_then(|fb| fb.artist.clone()))
-        .or_else(|| lenient.as_ref().and_then(|l| l.artist.clone()))
         .or_else(|| artist_hint.map(str::to_owned))
         .or(inferred_artist)
         .unwrap_or_else(|| "Unknown Artist".to_owned());
@@ -534,15 +535,13 @@ pub fn track_from_file(
     let album_artist_names = one_or_many(tag, Field::AlbumArtist);
     let album_artist = (!album_artist_names.is_empty())
         .then(|| album_artist_names.join(", "))
-        .or_else(|| fallback.as_ref().and_then(|fb| fb.album_artist.clone()))
-        .or_else(|| lenient.as_ref().and_then(|l| l.album_artist.clone()));
+        .or_else(|| fallback.as_ref().and_then(|fb| fb.album_artist.clone()));
     let album_artists = album_artist
         .as_deref()
         .map_or_else(Vec::new, |name| artist_refs(name, album_artist_names));
 
     let album_name = clean(tag.and_then(Accessor::album))
         .or_else(|| fallback.as_ref().and_then(|fb| fb.album.clone()))
-        .or_else(|| lenient.as_ref().and_then(|l| l.album.clone()))
         .or_else(|| album_hint.map(str::to_owned))
         .unwrap_or_default();
 
@@ -554,7 +553,6 @@ pub fn track_from_file(
                 .map(|fb| fb.track_number)
                 .filter(|n| *n > 0)
         })
-        .or_else(|| lenient.as_ref().and_then(|l| l.track_number))
         .unwrap_or(0);
 
     let disc_number = tag
@@ -565,19 +563,12 @@ pub fn track_from_file(
                 .map(|fb| fb.disc_number)
                 .filter(|n| *n > 0)
         })
-        .or_else(|| lenient.as_ref().and_then(|l| l.disc_number))
         .unwrap_or(0);
 
     let mut cover = extract_cover(tag, cache_dir);
     if cover.is_none()
         && let Some(ref fb) = fallback
         && let Some((ref data, ref mime)) = fb.cover_data
-    {
-        cover = cache_image_data(data, mime, cache_dir);
-    }
-    if cover.is_none()
-        && let Some(ref l) = lenient
-        && let Some((ref data, ref mime)) = l.cover
     {
         cover = cache_image_data(data, mime, cache_dir);
     }
@@ -597,8 +588,7 @@ pub fn track_from_file(
                 i32::from(date.day.unwrap_or_default()),
             )
         })
-        .or_else(|| fallback.as_ref()?.release_date)
-        .or_else(|| music::ReleaseDate::from_parts(lenient.as_ref()?.year?, 0, 0));
+        .or_else(|| fallback.as_ref()?.release_date);
     let year = release_date.map(|date| date.year() as i32);
 
     let release = match tag {
@@ -662,6 +652,7 @@ pub fn track_from_file(
         track: Track {
             id: Some(track_id(path)),
             name,
+            subtitle_len: 0,
             playable: is_playable(path),
             artists: artist,
             artist_refs: track_artist_refs,
@@ -774,6 +765,12 @@ pub fn shared_artists(tracks: &[Track]) -> Vec<ArtistRef> {
 /// The individual track artists, preferring ARTISTS over ARTIST without splitting any value.
 pub(super) fn artists(tag: &Tag) -> Vec<String> {
     one_or_many(Some(tag), Field::TrackArtist)
+}
+
+/// The individual album artists, preferring ALBUMARTISTS over ALBUMARTIST without splitting any
+/// value.
+pub(super) fn album_artists(tag: &Tag) -> Vec<String> {
+    one_or_many(Some(tag), Field::AlbumArtist)
 }
 
 /// The folder an untagged track's album is keyed by. A disc folder such as `CD1` or `Disc 2`
@@ -907,12 +904,90 @@ fn cache_image_data(data: &[u8], media_type_or_ext: &str, cache_dir: &Path) -> O
     let hash = hasher.finish();
 
     let dir = cache_dir.join(EMBEDDED_COVERS);
-    std::fs::create_dir_all(&dir).ok()?;
     let dest = dir.join(format!("{hash:016x}.{extension}"));
-    if !dest.exists() {
-        std::fs::write(&dest, data).ok()?;
+    match std::fs::metadata(&dest) {
+        Ok(kept) => mark_used(&dest, &kept),
+        Err(_) => keep_whole(&dir, &dest, data)
+            .inspect_err(|error| log::warn!("local: cannot keep a cover: {error}"))
+            .ok()?,
     }
     Some(format!("file://{}", dest.display()))
+}
+
+/// Marks a kept picture as taken out again, so [`forget_unused_covers`] counts its age from now.
+/// A mark younger than [`MARKED_AGAIN`] is left as it is.
+fn mark_used(dest: &Path, kept: &std::fs::Metadata) {
+    let fresh = kept
+        .modified()
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < MARKED_AGAIN);
+    if fresh {
+        return;
+    }
+    let marked = std::fs::File::options()
+        .write(true)
+        .open(dest)
+        .and_then(|file| file.set_modified(SystemTime::now()));
+    if let Err(error) = marked {
+        log::debug!("local: cannot mark a cover used: {error}");
+    }
+}
+
+/// Writes `data` to `dest` in `dir` through a file of its own that is renamed into place, so the
+/// scan threads that find the same cover in every track of an album never read one half written.
+/// The folder is made only when it is missing, which is once.
+fn keep_whole(dir: &Path, dest: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut file = match tempfile::NamedTempFile::new_in(dir) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(dir)?;
+            tempfile::NamedTempFile::new_in(dir)?
+        }
+        Err(error) => return Err(error),
+    };
+    file.write_all(data)?;
+    match file.persist(dest) {
+        Ok(_) => Ok(()),
+        // another thread put the same picture there first, which Windows will not replace
+        Err(_) if dest.exists() => Ok(()),
+        Err(error) => Err(error.error),
+    }
+}
+
+/// Deletes the pictures taken out of tags that no file of the library holds any more and that
+/// are older than [`UNUSED_COVERS`]. `kept` are the covers of every file the index keeps, as the
+/// tracks carry them.
+pub(super) fn forget_unused_covers<'a>(cache_dir: &Path, kept: impl Iterator<Item = &'a str>) {
+    let dir = cache_dir.join(EMBEDDED_COVERS);
+    let prefix = format!("file://{}", dir.display());
+    let kept: HashSet<&str> = kept
+        .filter_map(|cover| cover.strip_prefix(&prefix))
+        .map(|name| name.trim_start_matches(['/', '\\']))
+        .collect();
+    let Ok(listing) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    let Some(before) = SystemTime::now().checked_sub(UNUSED_COVERS) else {
+        return;
+    };
+    let mut forgotten = 0;
+    for entry in listing.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| kept.contains(name)) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified < before);
+        if old && std::fs::remove_file(entry.path()).is_ok() {
+            forgotten += 1;
+        }
+    }
+    if forgotten > 0 {
+        log::debug!("local: forgot {forgotten} covers no file holds any more");
+    }
 }
 
 /// The release type MusicBrainz tags name, `None` when they name no type and no compilation flag.

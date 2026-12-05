@@ -12,11 +12,12 @@ use anyhow::{Context as _, Result, bail};
 use async_trait::async_trait;
 use engine::Loudness;
 use music::cover::{self, CoverLimits};
+use music::features::{CollectionRadio, PlaylistCovers, Radio};
 use music::{
     AccountChoice, Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, ArtistRef, Encoding,
-    Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, MediaKind, MusicApi, Offer, Playlist,
-    PlaylistDetail, Quality, RadioSeed, SUGGESTIONS, SavedArtist, Track, UserProfile,
-    distinct_covers, escape,
+    Genre, GenreDetail, GenreItem, GenreSection, HomeFeed, MediaKind, MusicApi, Offer, Page, Pages,
+    Playlist, PlaylistDetail, Quality, RadioSeed, ReleaseDate, SUGGESTIONS, SavedArtist, Track,
+    UpcomingRelease, UserProfile, distinct_covers, escape,
 };
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -145,8 +146,9 @@ const PACE: Duration = Duration::from_millis(110);
 const RETRIES: u32 = 3;
 const BACKOFF: Duration = Duration::from_secs(1);
 
-/// How long an album waits for the gateway's disc numbers before it opens without them.
-const NUMBERING_WAIT: Duration = Duration::from_secs(5);
+/// How long an album waits for its full tracklist before it opens with the tracks the album
+/// answer embeds.
+const TRACKLIST_WAIT: Duration = Duration::from_secs(10);
 
 /// The public api's error codes for a call that goes through once asked again later.
 const QUOTA_ERROR: u64 = 4;
@@ -757,11 +759,70 @@ impl DeezerClient {
             .unwrap_or_default())
     }
 
+    /// One page of the user's favorite songs from `start`, newest first, and how many rows the
+    /// gateway listed on it, which is where the next page starts even when a row was unreadable.
+    async fn favorite_songs(&self, user_id: &str, start: usize) -> Result<(Page<Track>, usize)> {
+        let results = self
+            .gw(
+                "favorite_song.getList",
+                json!({ "user_id": user_id, "start": start, "nb": LIBRARY_PAGE }),
+            )
+            .await
+            .context("cannot load the favorite tracks")?;
+        let listed = results["data"].as_array().map_or(0, Vec::len);
+        let page = Page {
+            total: wire::number(&results, &["total"]).map(|total| total as usize),
+            items: wire::track_list(&results),
+        };
+        Ok((page, listed))
+    }
+
     async fn favorite(&self, method: &str, key: &str, id: &str) -> Result<()> {
         self.gw(method, json!({ key: id }))
             .await
             .with_context(|| format!("deezer {method} refused the change"))?;
         Ok(())
+    }
+
+    /// Every track of an album in its order, with the disc and place of each. The album answer
+    /// itself embeds only the first 25 tracks and leaves both numbers out, so the list is read
+    /// page by page from the album's own tracklist.
+    /// When an album that is not out yet comes out, in Unix seconds. Only an album whose release
+    /// day has not passed is asked about, so a released album costs no request. The instant
+    /// comes from the gateway's tracklist, or is midnight of the release day when the gateway
+    /// does not answer.
+    async fn release_at(&self, album_id: &str, day: Option<ReleaseDate>) -> Option<i64> {
+        let day = day?;
+        if day.full_day()? < jiff::ZonedDateTime::now().date() {
+            return None;
+        }
+        let page = json!({ "alb_id": album_id, "lang": "en", "header": true, "tab": 0 });
+        match self.gw("deezer.pageAlbum", page).await {
+            Ok(page) => wire::unlocks_at(&page["SONGS"]["data"]),
+            Err(error) => {
+                log::warn!("deezer: cannot read when album {album_id} comes out: {error:#}");
+                day.upcoming_midnight()
+            }
+        }
+    }
+
+    async fn album_songs(&self, album_id: &str) -> Result<Vec<Track>> {
+        let mut tracks = Vec::new();
+        let mut offset = 0;
+        loop {
+            let path = format!(
+                "/album/{}/tracks?index={offset}&limit={RELEASE_SONGS}",
+                escape::component(album_id)
+            );
+            let page = self.public(&path).await?;
+            let listed = page["data"].as_array().map_or(0, Vec::len);
+            let total = wire::number(&page, &["total"]).unwrap_or(0) as usize;
+            tracks.extend(wire::track_list(&page));
+            offset += listed;
+            if listed == 0 || offset >= total {
+                return Ok(tracks);
+            }
+        }
     }
 
     /// Up to `SUGGESTIONS` of the artist's own albums without the album the page is already
@@ -1093,7 +1154,37 @@ impl MusicApi for DeezerClient {
             id: Some(artist_id.to_owned()),
             channel: false,
         };
+        let albums: Vec<Album> = albums
+            .map(|page| {
+                page.get("data")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(wire::album)
+                    .map(|album| album.credit(&own))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let today = jiff::ZonedDateTime::now().date();
+        let upcoming = albums.iter().find(|album| {
+            album
+                .release_date
+                .and_then(ReleaseDate::full_day)
+                .is_some_and(|day| day >= today)
+        });
+        let upcoming_release = match upcoming {
+            Some(album) => self
+                .release_at(&album.id, album.release_date)
+                .await
+                .map(|release_at| UpcomingRelease {
+                    album: album.clone(),
+                    release_at,
+                }),
+            None => None,
+        };
         Ok(Artist {
+            upcoming_release,
             name: own.name.clone(),
             cover_large: detail
                 .get("picture_xl")
@@ -1105,18 +1196,7 @@ impl MusicApi for DeezerClient {
             monthly_listeners: wire::number(&detail, &["nb_fan"]),
             followers: None,
             top_tracks: top.map(|page| wire::track_list(&page)).unwrap_or_default(),
-            albums: albums
-                .map(|page| {
-                    page.get("data")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default()
-                        .iter()
-                        .filter_map(wire::album)
-                        .map(|album| album.credit(&own))
-                        .collect()
-                })
-                .unwrap_or_default(),
+            albums,
         })
     }
 
@@ -1270,15 +1350,36 @@ impl MusicApi for DeezerClient {
     }
 
     async fn saved_tracks(&self) -> Result<Vec<Track>> {
-        let user_id = self.user_id().await;
-        let results = self
-            .gw(
-                "favorite_song.getList",
-                json!({ "user_id": user_id, "start": 0, "nb": LIBRARY_PAGE }),
-            )
-            .await
-            .context("cannot load the favorite tracks")?;
-        Ok(wire::track_list(&results))
+        let mut pages = self.saved_tracks_paged().await?;
+        let mut tracks = Vec::new();
+        while let Some(page) = pages.recv().await {
+            tracks.extend(page?.items);
+        }
+        Ok(tracks)
+    }
+
+    async fn saved_tracks_paged(&self) -> Result<Pages<Track>> {
+        let (sink, pages) = tokio::sync::mpsc::channel(1);
+        let client = self.clone();
+        tokio::spawn(async move {
+            let user_id = client.user_id().await;
+            let mut start = 0;
+            loop {
+                let (page, listed) = match client.favorite_songs(&user_id, start).await {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        sink.send(Err(error)).await.ok();
+                        return;
+                    }
+                };
+                start += listed;
+                let last = listed == 0 || page.total.is_none_or(|total| start >= total);
+                if sink.send(Ok(page)).await.is_err() || last {
+                    return;
+                }
+            }
+        });
+        Ok(pages)
     }
 
     async fn set_track_saved(&self, track_id: &str, saved: bool) -> Result<()> {
@@ -1343,38 +1444,6 @@ impl MusicApi for DeezerClient {
         bail!("deezer cannot follow a playlist")
     }
 
-    async fn set_playlist_public(&self, _playlist_id: &str, _public: bool) -> Result<()> {
-        bail!("deezer cannot change a playlist's visibility")
-    }
-
-    async fn set_playlist_cover(&self, playlist_id: &str, image: Option<&[u8]>) -> Result<()> {
-        let jwt = self.jwt().await?;
-        match image {
-            Some(image) => {
-                let jpeg = cover::square_jpeg(image, COVER_LIMITS)?;
-                let picture = self.upload_picture(&jwt, jpeg).await?;
-                self.pipe(
-                    &jwt,
-                    SET_PICTURE,
-                    json!({ "playlistId": playlist_id, "picture": picture }),
-                )
-                .await
-                .context("cannot attach the picture")?;
-            }
-            None => {
-                let answer = self
-                    .pipe(&jwt, RESET_PICTURE, json!({ "playlistId": playlist_id }))
-                    .await
-                    .context("cannot reset the picture")?;
-                let reset = &answer["data"]["resetDefaultPlaylistCover"];
-                if reset["__typename"] != "ResetDefaultPlaylistCoverMutationOutput" {
-                    bail!("deezer would not reset the picture: {reset}");
-                }
-            }
-        }
-        Ok(())
-    }
-
     async fn add_track_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
         self.gw(
             "playlist.addSongs",
@@ -1433,32 +1502,30 @@ impl MusicApi for DeezerClient {
 
     async fn album(&self, album_id: &str) -> Result<AlbumDetail> {
         let path = format!("/album/{}", escape::component(album_id));
-        let (detail, listing) = tokio::join!(
+        let (detail, songs) = tokio::join!(
             self.public(&path),
-            tokio::time::timeout(
-                NUMBERING_WAIT,
-                self.gw(
-                    "song.getListByAlbum",
-                    json!({ "ALB_ID": album_id, "NB": RELEASE_SONGS }),
-                ),
-            ),
+            tokio::time::timeout(TRACKLIST_WAIT, self.album_songs(album_id)),
         );
         let detail = detail.with_context(|| format!("cannot load the album {album_id}"))?;
-        let mut tracks = detail
-            .get("tracks")
-            .map(wire::track_list)
-            .unwrap_or_default();
-        match listing {
-            Ok(Ok(listing)) => wire::number_tracks(&mut tracks, &listing),
-            Ok(Err(error)) => {
-                log::warn!("deezer: cannot read the disc numbers of album {album_id}: {error:#}")
-            }
-            Err(_) => {
-                log::warn!("deezer: the disc numbers of album {album_id} took too long")
-            }
-        }
         let album =
             wire::album(&detail).with_context(|| format!("cannot read the album {album_id}"))?;
+        let mut tracks = match songs {
+            Ok(Ok(songs)) => songs,
+            Ok(Err(error)) => {
+                log::warn!("deezer: cannot read the tracklist of album {album_id}: {error:#}");
+                Vec::new()
+            }
+            Err(_) => {
+                log::warn!("deezer: the tracklist of album {album_id} took too long");
+                Vec::new()
+            }
+        };
+        if tracks.is_empty() {
+            tracks = detail
+                .get("tracks")
+                .map(wire::track_list)
+                .unwrap_or_default();
+        }
         let genres: Vec<_> = detail["genres"]["data"]
             .as_array()
             .into_iter()
@@ -1467,11 +1534,22 @@ impl MusicApi for DeezerClient {
             .collect();
         album.date_tracks(&mut tracks);
         for track in &mut tracks {
+            wire::shelve(track, &album);
             if track.genres.is_empty() {
                 track.genres.clone_from(&genres);
             }
         }
-        Ok(AlbumDetail { album, tracks })
+        let release_at = match tracks.iter().any(|track| !track.playable) {
+            true => self.release_at(album_id, album.release_date).await,
+            false => None,
+        };
+        let mut detail = AlbumDetail {
+            album,
+            tracks,
+            release_at,
+        };
+        detail.hold_unreleased();
+        Ok(detail)
     }
 
     async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
@@ -1611,40 +1689,6 @@ impl MusicApi for DeezerClient {
         Ok(distinct_covers(&tracks, wanted))
     }
 
-    async fn track_radio(
-        &self,
-        track_id: &str,
-        _from: Option<&str>,
-    ) -> Result<(Vec<Track>, Option<String>)> {
-        let results = self
-            .gw(
-                "song.getSearchTrackMix",
-                json!({ "SNG_ID": track_id, "start": 0, "nb": 25 }),
-            )
-            .await;
-        match results {
-            Ok(results) => Ok((wire::track_list(&results), None)),
-            Err(error) => {
-                log::warn!("deezer: no track radio for {track_id}: {error:#}");
-                Ok((Vec::new(), None))
-            }
-        }
-    }
-
-    /// The artist's radio. Deezer keeps none for an album or a playlist, so theirs is blended.
-    async fn collection_radio(
-        &self,
-        _seed: RadioSeed,
-        id: &str,
-        _from: Option<&str>,
-    ) -> Result<(Vec<Track>, Option<String>)> {
-        let page = self
-            .public(&format!("/artist/{}/radio?limit=50", escape::component(id)))
-            .await
-            .context("cannot load the artist radio")?;
-        Ok((wire::track_list(&page), None))
-    }
-
     async fn search(&self, query: &str) -> Result<Vec<Track>> {
         let page = self
             .public(&format!("/search?q={}&limit=50", escape::component(query)))
@@ -1731,6 +1775,89 @@ impl MusicApi for DeezerClient {
         }
         let (name, sections) = self.shelves(genre_id).await?;
         Ok(GenreDetail { name, sections })
+    }
+}
+
+#[async_trait]
+impl Radio for DeezerClient {
+    async fn track_radio(
+        &self,
+        track_id: &str,
+        _from: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>)> {
+        let results = self
+            .gw(
+                "song.getSearchTrackMix",
+                json!({ "SNG_ID": track_id, "start": 0, "nb": 25 }),
+            )
+            .await;
+        match results {
+            Ok(results) => Ok((wire::track_list(&results), None)),
+            Err(error) => {
+                log::warn!("deezer: no track radio for {track_id}: {error:#}");
+                Ok((Vec::new(), None))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl CollectionRadio for DeezerClient {
+    fn seeds(&self) -> &'static [RadioSeed] {
+        &[RadioSeed::Artist]
+    }
+
+    /// The artist's radio. Deezer keeps none for an album or a playlist, so theirs is blended.
+    async fn collection_radio(
+        &self,
+        _seed: RadioSeed,
+        id: &str,
+        _from: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>)> {
+        let page = self
+            .public(&format!("/artist/{}/radio?limit=50", escape::component(id)))
+            .await
+            .context("cannot load the artist radio")?;
+        Ok((wire::track_list(&page), None))
+    }
+}
+
+#[async_trait]
+impl PlaylistCovers for DeezerClient {
+    async fn edit_playlist_appearance(
+        &self,
+        playlist_id: &str,
+        name: Option<&str>,
+        image: Option<&[u8]>,
+    ) -> Result<Option<String>> {
+        let jwt = self.jwt().await?;
+        match image {
+            Some(image) => {
+                let jpeg = cover::square_jpeg(image, COVER_LIMITS)?;
+                let picture = self.upload_picture(&jwt, jpeg).await?;
+                self.pipe(
+                    &jwt,
+                    SET_PICTURE,
+                    json!({ "playlistId": playlist_id, "picture": picture }),
+                )
+                .await
+                .context("cannot attach the picture")?;
+            }
+            None => {
+                let answer = self
+                    .pipe(&jwt, RESET_PICTURE, json!({ "playlistId": playlist_id }))
+                    .await
+                    .context("cannot reset the picture")?;
+                let reset = &answer["data"]["resetDefaultPlaylistCover"];
+                if reset["__typename"] != "ResetDefaultPlaylistCoverMutationOutput" {
+                    bail!("deezer would not reset the picture: {reset}");
+                }
+            }
+        }
+        if let Some(name) = name {
+            self.rename_playlist(playlist_id, name).await?;
+        }
+        Ok(music::features::current_cover(self, playlist_id).await)
     }
 }
 

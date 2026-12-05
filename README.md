@@ -203,24 +203,26 @@ in this repository rather than asking upstream to support the custom features.
 
 | Language | Translated | Coverage |
 | --- | --- | --- |
-| English (`en-US`) | 1570/1570 | 100% |
-| Deutsch (`de`) | 1425/1570 | 91% |
-| Español (`es`) | 1425/1570 | 91% |
-| Français (`fr`) | 1425/1570 | 91% |
-| Italiano (`it`) | 1425/1570 | 91% |
-| Bahasa Indonesia (`id`) | 1425/1570 | 91% |
-| 日本語 (`ja`) | 1425/1570 | 91% |
-| 한국어 (`ko`) | 1425/1570 | 91% |
-| Русский (`ru`) | 1425/1570 | 91% |
-| Українська (`uk`) | 1425/1570 | 91% |
-| Polski (`pl`) | 1425/1570 | 91% |
-| Čeština (`cs`) | 1425/1570 | 91% |
-| Português (Brasil) (`pt-BR`) | 1425/1570 | 91% |
-| Português (Portugal) (`pt-PT`) | 1425/1570 | 91% |
-| 简体中文 (`zh-CN`) | 1425/1570 | 91% |
-| Türkçe (`tr`) | 1425/1570 | 91% |
-| Shqip (`sq`) | 1425/1570 | 91% |
-| Tiếng Việt (`vi`) | 1425/1570 | 91% |
+| English (`en-US`) | 1661/1661 | 100% |
+| Deutsch (`de`) | 1426/1661 | 86% |
+| Español (`es`) | 1459/1661 | 88% |
+| Català (`ca`) | 1459/1661 | 88% |
+| Français (`fr`) | 1426/1661 | 86% |
+| Italiano (`it`) | 1426/1661 | 86% |
+| Bahasa Indonesia (`id`) | 1480/1661 | 89% |
+| 日本語 (`ja`) | 1426/1661 | 86% |
+| 한국어 (`ko`) | 1505/1661 | 91% |
+| Русский (`ru`) | 1428/1661 | 86% |
+| Українська (`uk`) | 1426/1661 | 86% |
+| Polski (`pl`) | 1426/1661 | 86% |
+| Čeština (`cs`) | 1501/1661 | 90% |
+| Português (Brasil) (`pt-BR`) | 1426/1661 | 86% |
+| Português (Portugal) (`pt-PT`) | 1426/1661 | 86% |
+| 简体中文 (`zh-CN`) | 1426/1661 | 86% |
+| Türkçe (`tr`) | 1426/1661 | 86% |
+| Shqip (`sq`) | 1426/1661 | 86% |
+| Tiếng Việt (`vi`) | 1426/1661 | 86% |
+| فارسی (`fa`) | 1434/1661 | 86% |
 
 <!-- i18n:end -->
 
@@ -263,8 +265,7 @@ Copyright (C) 2026 Sonora Contributors.
 Sonora is free software, released under the [GNU General Public License version
 3 or later](COPYING).
 
-Sonora is an unofficial client and is not affiliated with, endorsed by, or
-sponsored by Spotify AB.
+Sonora is an unofficial client.
 
 The binary also embeds the [Inter](https://github.com/rsms/inter) typeface (SIL
 Open Font License 1.1) and four interchangeable icon sets:

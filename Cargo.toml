@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "1.0.9"
+version = "1.0.10"
 edition = "2024"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/pelletiermaxime/sonora"
@@ -76,8 +76,8 @@ fastrand = "2.5"
 futures = "0.3"
 gethostname = "1.1"
 fluent-bundle = "0.16"
-gpui = { git = "https://github.com/sonorahq/gpui", rev = "848bff5841bcd87266adf68d297c18d2000e4321" }
-gpui_platform = { git = "https://github.com/sonorahq/gpui", rev = "848bff5841bcd87266adf68d297c18d2000e4321", features = [
+gpui = { git = "https://github.com/sonorahq/gpui", rev = "7975424ce706366d51f3c93e9212fdcb243f9a61" }
+gpui_platform = { git = "https://github.com/sonorahq/gpui", rev = "7975424ce706366d51f3c93e9212fdcb243f9a61", features = [
     "font-kit",
     "wayland",
     "x11",
@@ -88,6 +88,7 @@ x11rb = { version = "0.14", features = ["allow-unsafe-code"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
@@ -113,6 +114,7 @@ image = { version = "0.25", default-features = false, features = [
     "png",
     "webp",
 ] }
+fast_image_resize = { version = "6.2", default-features = false, features = ["image"] }
 jiff = { version = "1.0", default-features = false, features = [
     "std",
     "tz-system",
@@ -124,19 +126,20 @@ ksni = { version = "0.3", default-features = false, features = [
     "async-io",
     "blocking",
 ] }
-zbus = { version = "6", default-features = false, features = [
-    "proxy",
-    "tokio",
-] }
+# zbus 6 dropped its workarounds for xdg-dbus-proxy older than 0.1.6, which Ubuntu 24.04 and Linux
+# Mint 22 still ship, so every Flatpak bus connection fails its handshake there. Stay on zbus 5
+# until those releases carry a newer proxy.
+zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 libc = "0.2"
 lofty = "0.25"
 log = "0.4"
 md-5 = "0.11"
 mdns-sd = "0.22"
 moka = { version = "0.12", features = ["future", "sync"] }
-mpris-server = "0.11"
+mpris-server = "0.10"
 notify = "9.0"
 open = "5.4"
+pinyin = { version = "0.11", default-features = false, features = ["with_tone"] }
 block2 = "0.6"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
@@ -175,7 +178,7 @@ objc2-io-kit = { version = "0.3", default-features = false, features = [
     "std",
     "pwr_mgt",
 ] }
-ashpd = { version = "0.14", default-features = false, features = [
+ashpd = { version = "0.13", default-features = false, features = [
     "async-io",
     "inhibit",
     "settings",
@@ -207,6 +210,7 @@ rustls = { version = "0.23", default-features = false, features = [
     "ring",
     "std",
 ] }
+rustls-platform-verifier = "0.7"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = { version = "1.0", features = ["raw_value"] }
 scraper = "0.27"
@@ -218,8 +222,11 @@ sha2 = "0.11"
 smallvec = { version = "1.16", features = ["union"] }
 souvlaki = "0.9"
 sys-locale = "0.3"
+# `id3v2` lets the probe skip an ID3v2 tag, so an MP3 whose cover art outgrows the 1 MiB
+# probe window still opens.
 symphonia = { version = "0.6.1", default-features = false, features = [
     "aac",
+    "id3v2",
     "mkv",
     "ogg",
     "isomp4",
@@ -229,7 +236,7 @@ tray-icon = { version = "0.27", default-features = false }
 unic-langid = { version = "0.9", features = ["macros"] }
 unicode-bidi = "0.3"
 unicode-segmentation = "1.13"
-ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "22ee5d4" }
+ytmusic = { git = "https://github.com/sonorahq/ytmusic-rs", rev = "f625709" }
 
 percent-encoding = "2.3"
 prost = "0.14"
@@ -242,6 +249,7 @@ opensubsonic = { version = "0.7", default-features = false, features = ["rustls-
 tokio = { version = "1.54", features = [
     "rt-multi-thread",
     "net",
+    "fs",
     "io-util",
     "macros",
     "process",

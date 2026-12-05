@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
@@ -9,13 +10,17 @@ use futures::{StreamExt as _, stream};
 use music::Library;
 use music::cover::{self, CoverLimits};
 use music::escape;
+use music::features::{
+    CollectionRadio, PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, RadioStations,
+    ServerShares, SmartPlaylists,
+};
 use music::order;
 use music::smart::SmartPlaylistUpdate;
 use music::{
     Album, AlbumCatalogue, AlbumDetail, Artist, ArtistProfile, Codec, CoverSize, Genre,
     GenreDetail, GenreItem, GenreSection, HomeFeed, MediaKind, MusicApi, Playlist, PlaylistDetail,
-    RadioSeed, Report, SUGGESTIONS, SavedArtist, SmartPlaylist, SmartRules, Track, Transcode,
-    UserProfile, distinct_covers, iso_8601_to_epoch,
+    RadioSeed, RadioStation, Report, SUGGESTIONS, SavedArtist, SmartPlaylist, SmartRules,
+    StationDraft, Track, Transcode, UserProfile, distinct_covers, iso_8601_to_epoch,
 };
 use opensubsonic::api::lists::AlbumListType;
 use opensubsonic::data::{AlbumId3, AlbumWithSongsId3, Child, Genre as SourceGenre};
@@ -60,6 +65,18 @@ const NAVIDROME_LIBRARIES: (u32, u32) = (0, 58);
 /// ran against 0.64.2. An earlier Navidrome may answer them, but only a version whose
 /// contract was verified is declared.
 const NAVIDROME_SMART: (u32, u32) = (0, 64);
+/// The first Navidrome that makes share links through `createShare`.
+const NAVIDROME_SHARES: (u32, u32) = (0, 49);
+/// The first Navidrome that reads a song's subtitle tag and joins it onto the Subsonic title.
+const NAVIDROME_SUBTITLES: (u32, u32) = (0, 55);
+/// How many song ids one subtitle lookup names, which keeps its url under the 8 KB a proxy
+/// such as nginx takes by default.
+const SUBTITLE_BATCH: usize = 150;
+/// How many subtitle lookups run at once.
+const SUBTITLE_READS: usize = 4;
+/// How long a list waits for its subtitles before it shows without them, since the http client
+/// has no timeout of its own.
+const SUBTITLE_DEADLINE: Duration = Duration::from_secs(5);
 /// Navidrome takes up to 10 MB by default, and shows a cover at most this large.
 const PLAYLIST_COVER: CoverLimits = CoverLimits {
     side: 1500,
@@ -111,6 +128,9 @@ pub struct SubsonicClient {
     /// endpoint is rate-limited, so a run of playlist calls shares one token and signs in
     /// again only after the server refuses it.
     token: Arc<tokio::sync::Mutex<Option<String>>>,
+    /// Set once Navidrome's own API refuses this account's sign-in, so subtitle lookups stop
+    /// rather than trying the rate-limited sign-in again on every list.
+    subtitles_failed: Arc<AtomicBool>,
 }
 
 /// The request options that take a `musicFolderId`, so `SubsonicClient::scoped` can limit any
@@ -216,6 +236,7 @@ impl SubsonicClient {
             scope: Arc::default(),
             navidrome: Arc::default(),
             token: Arc::default(),
+            subtitles_failed: Arc::default(),
         })
     }
 
@@ -253,20 +274,20 @@ impl SubsonicClient {
     /// take no library. `None` when the library's albums cannot be read.
     async fn held(&self, songs: Vec<Child>) -> Option<Vec<Track>> {
         let held = self.library_albums().await.ok()?;
-        Some(
-            songs
-                .into_iter()
-                .map(|song| self.song(song))
-                .filter(|track| {
-                    held.as_ref().is_none_or(|held| {
-                        track
-                            .album_id
-                            .as_deref()
-                            .is_some_and(|album| held.contains(album))
-                    })
+        let mut tracks: Vec<Track> = songs
+            .into_iter()
+            .map(|song| self.song(song))
+            .filter(|track| {
+                held.as_ref().is_none_or(|held| {
+                    track
+                        .album_id
+                        .as_deref()
+                        .is_some_and(|album| held.contains(album))
                 })
-                .collect(),
-        )
+            })
+            .collect();
+        self.mark_subtitles(&mut tracks).await;
+        Some(tracks)
     }
 
     /// Every album id in the given libraries, paged through the empty-query search that every
@@ -372,6 +393,77 @@ impl SubsonicClient {
             .is_some_and(|version| version >= NAVIDROME_SMART)
     }
 
+    /// Whether the server is a Navidrome that makes share links and lets this account make
+    /// them. Navidrome reports its `EnableSharing` setting as the account's share role. Other
+    /// servers are left out because some of them read every shared id as a song's, so an
+    /// album's id could share an unrelated song.
+    pub async fn takes_shares(&self) -> bool {
+        if !self
+            .navidrome_release()
+            .await
+            .is_some_and(|version| version >= NAVIDROME_SHARES)
+        {
+            return false;
+        }
+        match self.client.get_user(&self.username).await {
+            Ok(user) => user.share_role == Some(true),
+            Err(error) => {
+                log::info!(
+                    "subsonic: cannot ask whether the account may share: {}",
+                    bare(error)
+                );
+                false
+            }
+        }
+    }
+
+    /// The url of a share of `id` this account already made that has not run out, so copying
+    /// the same item's link again hands out the same link. Only Navidrome's own API names the
+    /// item a share is of, and only the Subsonic one gives its public url. Any failure answers
+    /// `None`, and the caller makes a new share.
+    async fn kept_share(&self, id: &str) -> Option<String> {
+        let response = self
+            .navidrome_send(reqwest::Method::GET, "/api/share", None)
+            .await
+            .inspect_err(|error| log::info!("subsonic: cannot list navidrome shares: {error:#}"))
+            .ok()?
+            .error_for_status()
+            .ok()?;
+        let listed: Vec<serde_json::Value> = response.json().await.ok()?;
+        let now = jiff::Timestamp::now();
+        let kept = listed
+            .iter()
+            .filter(|share| {
+                // Navidrome signs an account in under any spelling of its name.
+                share["resourceIds"].as_str() == Some(id)
+                    && share["username"]
+                        .as_str()
+                        .is_some_and(|user| user.eq_ignore_ascii_case(&self.username))
+            })
+            .filter(|share| {
+                share["expiresAt"]
+                    .as_str()
+                    .and_then(|expires| expires.parse::<jiff::Timestamp>().ok())
+                    .is_none_or(|expires| expires > now)
+            })
+            .filter_map(|share| share["id"].as_str())
+            .collect::<HashSet<_>>();
+        if kept.is_empty() {
+            return None;
+        }
+        let shares = self
+            .client
+            .get_shares()
+            .await
+            .map_err(bare)
+            .inspect_err(|error| log::info!("subsonic: cannot list shares: {error}"))
+            .ok()?;
+        shares
+            .into_iter()
+            .find(|share| kept.contains(share.id.as_str()) && !share.url.is_empty())
+            .map(|share| share.url)
+    }
+
     /// Signs in to Navidrome's own API and answers the token its requests carry.
     async fn navidrome_login(&self) -> Result<String> {
         let answer: serde_json::Value = self
@@ -456,6 +548,138 @@ impl SubsonicClient {
             None => request,
         })
         .await
+    }
+
+    /// Marks the subtitle Navidrome joined onto the end of each track's name, so a list can draw
+    /// it fainter. The Subsonic API names only the joined title, so the bare titles come from
+    /// Navidrome's own API. A name that ends without a closing bracket cannot carry one and is
+    /// never asked about. A failure leaves the tracks as they are, and a refused sign-in stops
+    /// later lookups.
+    async fn mark_subtitles(&self, tracks: &mut [Track]) {
+        let ids: Vec<String> = tracks
+            .iter()
+            .filter(|track| track.name.ends_with([')', ']', '}', '>']))
+            .filter_map(Track::provider_id)
+            .map(str::to_owned)
+            .collect();
+        if ids.is_empty() || self.subtitles_failed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(bare) = tokio::time::timeout(SUBTITLE_DEADLINE, self.subtitled_titles(ids)).await
+        else {
+            log::debug!("subsonic: navidrome subtitles took too long");
+            return;
+        };
+        for track in tracks {
+            let Some(title) = track.provider_id().and_then(|id| bare.get(id)) else {
+                continue;
+            };
+            if let Some(subtitle) = track.name.strip_prefix(title.as_str()).map(str::to_owned) {
+                track.mark_subtitle(subtitle.trim_start());
+            }
+        }
+    }
+
+    /// The bare title of every song in `ids` that has a subtitle, by song id, read in batches.
+    /// A server that joins no subtitles answers nothing, and a batch that fails is left out.
+    async fn subtitled_titles(&self, ids: Vec<String>) -> HashMap<String, String> {
+        if !self
+            .navidrome_release()
+            .await
+            .is_some_and(|version| version >= NAVIDROME_SUBTITLES)
+        {
+            return HashMap::new();
+        }
+        // one sign-in up front, so a refused account costs one attempt at the rate-limited
+        // endpoint rather than one per batch
+        if let Err(error) = self.navidrome_token().await {
+            log::info!("subsonic: cannot sign in to read navidrome subtitles: {error:#}");
+            self.subtitles_failed.store(true, Ordering::Relaxed);
+            return HashMap::new();
+        }
+        let reads: Vec<Result<Vec<(String, String)>>> =
+            stream::iter(ids.chunks(SUBTITLE_BATCH).map(<[String]>::to_vec))
+                .map(|batch| async move { self.bare_titles(&batch).await })
+                .buffer_unordered(SUBTITLE_READS)
+                .collect()
+                .await;
+        let mut bare = HashMap::new();
+        for read in reads {
+            match read {
+                Ok(titles) => bare.extend(titles),
+                Err(error) => log::debug!("subsonic: cannot read navidrome subtitles: {error:#}"),
+            }
+        }
+        bare
+    }
+
+    /// The bare title of every song in `ids` that has a subtitle, by song id, from Navidrome's
+    /// own API.
+    async fn bare_titles(&self, ids: &[String]) -> Result<Vec<(String, String)>> {
+        let query = ids
+            .iter()
+            .map(|id| format!("id={}", escape::component(id)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let path = format!("/api/song?{query}&_start=0&_end={}", ids.len());
+        let songs: Vec<serde_json::Value> = self
+            .navidrome_send(reqwest::Method::GET, &path, None)
+            .await?
+            .error_for_status()
+            .context("navidrome refused the song lookup")?
+            .json()
+            .await
+            .context("navidrome answered the song lookup with no json")?;
+        Ok(songs
+            .iter()
+            .filter(|song| song["tags"]["subtitle"].is_array())
+            .filter_map(|song| {
+                Some((
+                    song["id"].as_str()?.to_owned(),
+                    song["title"].as_str()?.to_owned(),
+                ))
+            })
+            .collect())
+    }
+
+    /// The playlist and its songs as the Subsonic API lists them, with no subtitles marked.
+    async fn read_playlist(&self, playlist_id: &str) -> Result<PlaylistDetail> {
+        let detail = self
+            .client
+            .get_playlist(playlist_id)
+            .await
+            .map_err(bare)
+            .with_context(|| format!("cannot load the playlist {playlist_id}"))?;
+        let tracks: Vec<Track> = detail
+            .entry
+            .iter()
+            .map(|song| self.song(song.clone()))
+            .collect();
+        let cover = detail
+            .cover_art
+            .as_deref()
+            .and_then(|id| self.cover_url(id, COVER));
+        let mut playlist = wire::playlist(
+            &detail.id,
+            &detail.name,
+            detail.owner.as_deref(),
+            detail.public.unwrap_or(false),
+            detail.song_count.unwrap_or(0).max(0) as u32,
+            cover,
+            &self.username,
+        );
+        playlist.read_only = detail.readonly.unwrap_or(false);
+        if playlist.track_count == 0 {
+            playlist.track_count = tracks.len() as u32;
+        }
+        if playlist.cover.is_none() {
+            playlist.cover = tracks.iter().find_map(|track| track.cover.clone());
+        }
+        Ok(PlaylistDetail {
+            playlist,
+            tracks,
+            continuation: None,
+        })
     }
 
     /// The refusal a Navidrome playlist call answers with, spelled for the listener: a
@@ -667,16 +891,19 @@ impl SubsonicClient {
         }
     }
 
+    /// An artist's picture: the image url the server names, or its cover art at `size`, the
+    /// list size for a card and `COVER_LARGE` only for the artist page's own header.
     fn artist_cover(
         &self,
         art: Option<&str>,
         image: Option<&str>,
         fallback: &str,
+        size: i32,
     ) -> Option<String> {
         if let Some(url) = image.filter(|url| !url.is_empty()) {
             return Some(url.to_owned());
         }
-        self.cover_large(art, fallback)
+        self.cover_url(art.filter(|id| !id.is_empty()).unwrap_or(fallback), size)
     }
 
     /// Up to `SUGGESTIONS` of the artist's own albums in the chosen library, without the album
@@ -716,6 +943,7 @@ impl SubsonicClient {
                     artist.cover_art.as_deref(),
                     artist.artist_image_url.as_deref(),
                     &artist.id,
+                    COVER,
                 ),
                 id: artist.id.clone(),
                 name: artist.name.clone(),
@@ -812,6 +1040,7 @@ impl MusicApi for SubsonicClient {
             detail.cover_art.as_deref(),
             detail.artist_image_url.as_deref(),
             artist_id,
+            COVER_LARGE,
         );
 
         let biography = self
@@ -858,6 +1087,7 @@ impl MusicApi for SubsonicClient {
                 .collect();
             keep_held(&mut top_tracks);
         }
+        self.mark_subtitles(&mut top_tracks).await;
 
         let albums = detail
             .album
@@ -867,6 +1097,7 @@ impl MusicApi for SubsonicClient {
             .collect();
 
         Ok(Artist {
+            upcoming_release: None,
             name,
             cover_large,
             banner: None,
@@ -918,6 +1149,7 @@ impl MusicApi for SubsonicClient {
                     detail.cover_art.as_deref(),
                     detail.artist_image_url.as_deref(),
                     &id,
+                    COVER,
                 )?;
                 Some((id, cover))
             });
@@ -938,7 +1170,7 @@ impl MusicApi for SubsonicClient {
             .await
             .map_err(bare)
             .context("cannot load the starred songs")?;
-        Ok(starred
+        let mut tracks = starred
             .song
             .into_iter()
             .map(|song| {
@@ -947,7 +1179,9 @@ impl MusicApi for SubsonicClient {
                 track.added_at = liked.or(track.added_at);
                 track
             })
-            .collect())
+            .collect::<Vec<_>>();
+        self.mark_subtitles(&mut tracks).await;
+        Ok(tracks)
     }
 
     /// Every song on the server. An empty `search3` query lists the whole library on
@@ -978,6 +1212,7 @@ impl MusicApi for SubsonicClient {
             }
             offset += fetched as i32;
         }
+        self.mark_subtitles(&mut tracks).await;
         Ok(tracks)
     }
 
@@ -994,12 +1229,17 @@ impl MusicApi for SubsonicClient {
             .await
             .map_err(bare)
             .with_context(|| format!("cannot load the song {track_id}"))?;
-        Ok(self.song(song))
+        let mut track = [self.song(song)];
+        self.mark_subtitles(&mut track).await;
+        let [track] = track;
+        Ok(track)
     }
 
     /// Sends the position and state through `reportPlayback`, with scrobbling left to `played`.
     /// A server without the extension only hears that the track is playing, through the
-    /// now-playing form of `scrobble`, since it has nowhere to put a position.
+    /// now-playing form of `scrobble`, since it has nowhere to put a position. It skips
+    /// `Report::Progress`, since Navidrome moves the position on by itself and forwards every
+    /// playing report to Last.fm and ListenBrainz as a new now playing.
     async fn report(&self, track_id: &str, report: Report, position: Duration) -> Result<()> {
         if !self.lists(PLAYBACK_REPORT).await {
             return match report {
@@ -1009,11 +1249,12 @@ impl MusicApi for SubsonicClient {
                     .await
                     .map_err(bare)
                     .with_context(|| format!("cannot report {track_id} as playing")),
-                Report::Paused | Report::Stopped => Ok(()),
+                Report::Progress | Report::Paused | Report::Stopped => Ok(()),
             };
         }
         let state = match report {
             Report::Playing => "playing",
+            Report::Progress => return Ok(()),
             Report::Paused => "paused",
             Report::Stopped => "stopped",
         };
@@ -1088,138 +1329,6 @@ impl MusicApi for SubsonicClient {
         Ok(())
     }
 
-    async fn set_playlist_public(&self, playlist_id: &str, public: bool) -> Result<()> {
-        self.client
-            .update_playlist(playlist_id, &UpdatePlaylistOptions::new().public(public))
-            .await
-            .map_err(bare)
-            .context("cannot change the playlist visibility")
-    }
-
-    /// Goes through Navidrome's own API, since Subsonic has no way to upload a picture.
-    /// Taking the picture off brings back the mosaic Navidrome draws.
-    async fn set_playlist_cover(&self, playlist_id: &str, image: Option<&[u8]>) -> Result<()> {
-        let path = format!("/api/playlist/{}/image", escape::component(playlist_id));
-        let (method, multipart) = match image {
-            Some(image) => {
-                let jpeg = cover::square_jpeg(image, PLAYLIST_COVER)?;
-                let boundary = format!("sonora{:016x}", fastrand::u64(..));
-                let mut body = format!(
-                    "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
-                )
-                .into_bytes();
-                body.extend_from_slice(&jpeg);
-                body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-                (
-                    reqwest::Method::POST,
-                    Some((format!("multipart/form-data; boundary={boundary}"), body)),
-                )
-            }
-            None => (reqwest::Method::DELETE, None),
-        };
-        let response = self
-            .navidrome_request(method, &path, |request| match &multipart {
-                Some((content_type, body)) => request
-                    .header("Content-Type", content_type.clone())
-                    .body(body.clone()),
-                None => request,
-            })
-            .await?;
-        let status = response.status();
-        if !status.is_success() {
-            let reason = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "navidrome refused the cover with {status}: {}",
-                reason.trim()
-            );
-        }
-        Ok(())
-    }
-
-    /// Reads one playlist's rules and edit bookkeeping from Navidrome's own API, which the
-    /// Subsonic playlist calls have no answer for.
-    async fn smart_playlist(&self, playlist_id: &str) -> Result<SmartPlaylist> {
-        let response = self
-            .navidrome_send(
-                reqwest::Method::GET,
-                &format!("/api/playlist/{}", escape::component(playlist_id)),
-                None,
-            )
-            .await?;
-        if !response.status().is_success() {
-            return Err(Self::playlist_refusal(response).await);
-        }
-        let value: serde_json::Value = response
-            .json()
-            .await
-            .context("navidrome answered no json for the playlist")?;
-        Ok(self.read_smart_playlist(&value)?)
-    }
-
-    /// Creates a smart playlist from rules, going through Navidrome's own API since the
-    /// Subsonic create call carries none. The server owns the new playlist's id and owner.
-    async fn create_smart_playlist(&self, name: &str, rules: &SmartRules) -> Result<String> {
-        let problems = rules.problems();
-        if !problems.is_empty() {
-            anyhow::bail!("the rules are not ready to save: {}", describe(&problems));
-        }
-        let response = self
-            .navidrome_send(
-                reqwest::Method::POST,
-                "/api/playlist",
-                Some(serde_json::json!({
-                    "name": name,
-                    "rules": rules.to_wire(),
-                })),
-            )
-            .await?;
-        if !response.status().is_success() {
-            return Err(Self::playlist_refusal(response).await);
-        }
-        let value: serde_json::Value = response
-            .json()
-            .await
-            .context("navidrome answered no json for the new playlist")?;
-        value["id"]
-            .as_str()
-            .map(str::to_owned)
-            .context("navidrome answered no id for the new playlist")
-    }
-
-    /// Writes the fields `update` names through Navidrome's own API. The server changes only
-    /// the fields the body carries, so a save never sends a field the edit did not touch, and
-    /// rules the editor cannot show come back unchanged inside the tree.
-    async fn update_smart_playlist(
-        &self,
-        playlist_id: &str,
-        update: SmartPlaylistUpdate,
-    ) -> Result<SmartPlaylist> {
-        if update.is_empty() {
-            anyhow::bail!("the edit changes nothing");
-        }
-        if let Some(rules) = &update.rules {
-            let problems = rules.problems();
-            if !problems.is_empty() {
-                anyhow::bail!("the rules are not ready to save: {}", describe(&problems));
-            }
-        }
-        let response = self
-            .navidrome_send(
-                reqwest::Method::PUT,
-                &format!("/api/playlist/{}", escape::component(playlist_id)),
-                Some(update.to_wire()),
-            )
-            .await?;
-        if !response.status().is_success() {
-            return Err(Self::playlist_refusal(response).await);
-        }
-        let value: serde_json::Value = response
-            .json()
-            .await
-            .context("navidrome answered no json for the saved playlist")?;
-        Ok(self.read_smart_playlist(&value)?)
-    }
-
     async fn add_track_to_playlist(&self, playlist_id: &str, track_id: &str) -> Result<()> {
         self.client
             .update_playlist(
@@ -1251,25 +1360,6 @@ impl MusicApi for SubsonicClient {
             .await
             .map_err(bare)
             .context("cannot remove the track from the playlist")
-    }
-
-    /// Writes the playlist's whole order back through `createPlaylist`, which replaces the
-    /// songs of the playlist it names, since Subsonic has no call that moves one.
-    async fn reorder_playlist(
-        &self,
-        playlist_id: &str,
-        seen: &[String],
-        wanted: &[String],
-    ) -> Result<()> {
-        let detail = self
-            .client
-            .get_playlist(playlist_id)
-            .await
-            .map_err(bare)
-            .context("cannot load the playlist")?;
-        let held: Vec<&str> = detail.entry.iter().map(|song| song.id.as_str()).collect();
-        let songs = reordered(&held, seen, wanted)?;
-        self.replace_songs(playlist_id, &songs).await
     }
 
     async fn saved_albums(&self) -> Result<Vec<Album>> {
@@ -1335,6 +1425,7 @@ impl MusicApi for SubsonicClient {
                     artist.cover_art.as_deref(),
                     artist.artist_image_url.as_deref(),
                     &artist.id,
+                    COVER,
                 );
                 SavedArtist {
                     added_at: iso_8601_to_epoch(artist.starred.as_deref()),
@@ -1360,6 +1451,7 @@ impl MusicApi for SubsonicClient {
                     artist.cover_art.as_deref(),
                     artist.artist_image_url.as_deref(),
                     &artist.id,
+                    COVER,
                 );
                 wire::saved_artist(&artist, cover)
             })
@@ -1385,6 +1477,7 @@ impl MusicApi for SubsonicClient {
             .into_iter()
             .map(|song| self.song(song))
             .collect();
+        self.mark_subtitles(&mut tracks).await;
         album.date_tracks(&mut tracks);
         // a server answers in whatever order it keeps; an album is heard in disc and track order
         tracks.sort_by(|a, b| {
@@ -1392,7 +1485,11 @@ impl MusicApi for SubsonicClient {
                 .cmp(&(b.disc_number, b.track_number))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        Ok(AlbumDetail { album, tracks })
+        Ok(AlbumDetail {
+            album,
+            tracks,
+            release_at: None,
+        })
     }
 
     async fn album_tracks(&self, album_id: &str) -> Result<Vec<Track>> {
@@ -1446,42 +1543,9 @@ impl MusicApi for SubsonicClient {
     }
 
     async fn playlist(&self, playlist_id: &str) -> Result<PlaylistDetail> {
-        let detail = self
-            .client
-            .get_playlist(playlist_id)
-            .await
-            .map_err(bare)
-            .with_context(|| format!("cannot load the playlist {playlist_id}"))?;
-        let tracks: Vec<Track> = detail
-            .entry
-            .iter()
-            .map(|song| self.song(song.clone()))
-            .collect();
-        let cover = detail
-            .cover_art
-            .as_deref()
-            .and_then(|id| self.cover_url(id, COVER));
-        let mut playlist = wire::playlist(
-            &detail.id,
-            &detail.name,
-            detail.owner.as_deref(),
-            detail.public.unwrap_or(false),
-            detail.song_count.unwrap_or(0).max(0) as u32,
-            cover,
-            &self.username,
-        );
-        playlist.read_only = detail.readonly.unwrap_or(false);
-        if playlist.track_count == 0 {
-            playlist.track_count = tracks.len() as u32;
-        }
-        if playlist.cover.is_none() {
-            playlist.cover = tracks.iter().find_map(|track| track.cover.clone());
-        }
-        Ok(PlaylistDetail {
-            playlist,
-            tracks,
-            continuation: None,
-        })
+        let mut detail = self.read_playlist(playlist_id).await?;
+        self.mark_subtitles(&mut detail.tracks).await;
+        Ok(detail)
     }
 
     async fn playlist_tracks(&self, playlist_id: &str) -> Result<Vec<Track>> {
@@ -1489,59 +1553,8 @@ impl MusicApi for SubsonicClient {
     }
 
     async fn playlist_covers(&self, playlist_id: &str, wanted: usize) -> Result<Vec<String>> {
-        let tracks = self.playlist_tracks(playlist_id).await?;
+        let tracks = self.read_playlist(playlist_id).await?.tracks;
         Ok(distinct_covers(&tracks, wanted))
-    }
-
-    async fn track_radio(
-        &self,
-        track_id: &str,
-        _from: Option<&str>,
-    ) -> Result<(Vec<Track>, Option<String>)> {
-        let similar = self
-            .client
-            .get_similar_songs2(track_id, Some(RADIO_COUNT))
-            .await
-            .map_err(bare);
-        // a membership that cannot be read leaves the answer to the scoped fallback
-        if let Ok(songs) = similar
-            && !songs.is_empty()
-            && let Some(songs) = self.held(songs).await
-            && !songs.is_empty()
-        {
-            return Ok((songs, None));
-        }
-        let random = self
-            .client
-            .get_random_songs(&self.scoped(RandomSongsOptions::new().size(20)))
-            .await
-            .map_err(bare)
-            .context("cannot load a radio fallback")?;
-        Ok((
-            random
-                .into_iter()
-                .map(|song| self.song(song))
-                .filter(|track| track.id.as_deref() != Some(track_id))
-                .collect(),
-            None,
-        ))
-    }
-
-    /// The songs `getSimilarSongs` finds like a whole album or artist, kept to the chosen
-    /// library. An answer with nothing in it leaves the radio to be blended.
-    async fn collection_radio(
-        &self,
-        _seed: RadioSeed,
-        id: &str,
-        _from: Option<&str>,
-    ) -> Result<(Vec<Track>, Option<String>)> {
-        let songs = self
-            .client
-            .get_similar_songs(id, Some(RADIO_COUNT))
-            .await
-            .map_err(bare)
-            .context("cannot load similar songs")?;
-        Ok((self.held(songs).await.unwrap_or_default(), None))
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Track>> {
@@ -1591,6 +1604,7 @@ impl MusicApi for SubsonicClient {
                     artist.cover_art.as_deref(),
                     artist.artist_image_url.as_deref(),
                     &artist.id,
+                    COVER,
                 );
                 wire::saved_artist(artist, cover)
             })
@@ -1728,6 +1742,308 @@ impl MusicApi for SubsonicClient {
         Ok(albums
             .into_iter()
             .find_map(|album| self.convert_album(album).cover))
+    }
+}
+
+#[async_trait]
+impl Radio for SubsonicClient {
+    async fn track_radio(
+        &self,
+        track_id: &str,
+        _from: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>)> {
+        let similar = self
+            .client
+            .get_similar_songs2(track_id, Some(RADIO_COUNT))
+            .await
+            .map_err(bare);
+        // a membership that cannot be read leaves the answer to the scoped fallback
+        if let Ok(songs) = similar
+            && !songs.is_empty()
+            && let Some(songs) = self.held(songs).await
+            && !songs.is_empty()
+        {
+            return Ok((songs, None));
+        }
+        let random = self
+            .client
+            .get_random_songs(&self.scoped(RandomSongsOptions::new().size(20)))
+            .await
+            .map_err(bare)
+            .context("cannot load a radio fallback")?;
+        let mut tracks: Vec<Track> = random
+            .into_iter()
+            .map(|song| self.song(song))
+            .filter(|track| track.provider_id() != Some(track_id))
+            .collect();
+        self.mark_subtitles(&mut tracks).await;
+        Ok((tracks, None))
+    }
+}
+
+#[async_trait]
+impl CollectionRadio for SubsonicClient {
+    fn seeds(&self) -> &'static [RadioSeed] {
+        crate::RADIO_SEEDS
+    }
+
+    /// The songs `getSimilarSongs` finds like a whole album or artist, kept to the chosen
+    /// library. An answer with nothing in it leaves the radio to be blended.
+    async fn collection_radio(
+        &self,
+        _seed: RadioSeed,
+        id: &str,
+        _from: Option<&str>,
+    ) -> Result<(Vec<Track>, Option<String>)> {
+        let songs = self
+            .client
+            .get_similar_songs(id, Some(RADIO_COUNT))
+            .await
+            .map_err(bare)
+            .context("cannot load similar songs")?;
+        Ok((self.held(songs).await.unwrap_or_default(), None))
+    }
+}
+
+#[async_trait]
+impl PlaylistOrder for SubsonicClient {
+    /// Writes the playlist's whole order back through `createPlaylist`, which replaces the
+    /// songs of the playlist it names, since Subsonic has no call that moves one.
+    async fn reorder_playlist(
+        &self,
+        playlist_id: &str,
+        seen: &[String],
+        wanted: &[String],
+    ) -> Result<()> {
+        let detail = self
+            .client
+            .get_playlist(playlist_id)
+            .await
+            .map_err(bare)
+            .context("cannot load the playlist")?;
+        let held: Vec<&str> = detail.entry.iter().map(|song| song.id.as_str()).collect();
+        let songs = reordered(&held, seen, wanted)?;
+        self.replace_songs(playlist_id, &songs).await
+    }
+}
+
+#[async_trait]
+impl PlaylistVisibility for SubsonicClient {
+    async fn set_playlist_public(&self, playlist_id: &str, public: bool) -> Result<()> {
+        self.client
+            .update_playlist(playlist_id, &UpdatePlaylistOptions::new().public(public))
+            .await
+            .map_err(bare)
+            .context("cannot change the playlist visibility")
+    }
+}
+
+#[async_trait]
+impl PlaylistCovers for SubsonicClient {
+    /// Goes through Navidrome's own API, since Subsonic has no way to upload a picture.
+    /// Taking the picture off brings back the mosaic Navidrome draws.
+    async fn edit_playlist_appearance(
+        &self,
+        playlist_id: &str,
+        name: Option<&str>,
+        image: Option<&[u8]>,
+    ) -> Result<Option<String>> {
+        let path = format!("/api/playlist/{}/image", escape::component(playlist_id));
+        let (method, multipart) = match image {
+            Some(image) => {
+                let jpeg = cover::square_jpeg(image, PLAYLIST_COVER)?;
+                let boundary = format!("sonora{:016x}", fastrand::u64(..));
+                let mut body = format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"cover.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n"
+                )
+                .into_bytes();
+                body.extend_from_slice(&jpeg);
+                body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+                (
+                    reqwest::Method::POST,
+                    Some((format!("multipart/form-data; boundary={boundary}"), body)),
+                )
+            }
+            None => (reqwest::Method::DELETE, None),
+        };
+        let response = self
+            .navidrome_request(method, &path, |request| match &multipart {
+                Some((content_type, body)) => request
+                    .header("Content-Type", content_type.clone())
+                    .body(body.clone()),
+                None => request,
+            })
+            .await?;
+        let status = response.status();
+        if !status.is_success() {
+            let reason = response.text().await.unwrap_or_default();
+            anyhow::bail!(
+                "navidrome refused the cover with {status}: {}",
+                reason.trim()
+            );
+        }
+        if let Some(name) = name {
+            self.rename_playlist(playlist_id, name).await?;
+        }
+        Ok(music::features::current_cover(self, playlist_id).await)
+    }
+}
+
+#[async_trait]
+impl SmartPlaylists for SubsonicClient {
+    /// Reads one playlist's rules and edit bookkeeping from Navidrome's own API, which the
+    /// Subsonic playlist calls have no answer for.
+    async fn smart_playlist(&self, playlist_id: &str) -> Result<SmartPlaylist> {
+        let response = self
+            .navidrome_send(
+                reqwest::Method::GET,
+                &format!("/api/playlist/{}", escape::component(playlist_id)),
+                None,
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::playlist_refusal(response).await);
+        }
+        let value: serde_json::Value = response
+            .json()
+            .await
+            .context("navidrome answered no json for the playlist")?;
+        Ok(self.read_smart_playlist(&value)?)
+    }
+
+    /// Creates a smart playlist from rules, going through Navidrome's own API since the
+    /// Subsonic create call carries none. The server owns the new playlist's id and owner.
+    async fn create_smart_playlist(&self, name: &str, rules: &SmartRules) -> Result<String> {
+        let problems = rules.problems();
+        if !problems.is_empty() {
+            anyhow::bail!("the rules are not ready to save: {}", describe(&problems));
+        }
+        let response = self
+            .navidrome_send(
+                reqwest::Method::POST,
+                "/api/playlist",
+                Some(serde_json::json!({
+                    "name": name,
+                    "rules": rules.to_wire(),
+                })),
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::playlist_refusal(response).await);
+        }
+        let value: serde_json::Value = response
+            .json()
+            .await
+            .context("navidrome answered no json for the new playlist")?;
+        value["id"]
+            .as_str()
+            .map(str::to_owned)
+            .context("navidrome answered no id for the new playlist")
+    }
+
+    /// Writes the fields `update` names through Navidrome's own API. The server changes only
+    /// the fields the body carries, so a save never sends a field the edit did not touch, and
+    /// rules the editor cannot show come back unchanged inside the tree.
+    async fn update_smart_playlist(
+        &self,
+        playlist_id: &str,
+        update: SmartPlaylistUpdate,
+    ) -> Result<SmartPlaylist> {
+        if update.is_empty() {
+            anyhow::bail!("the edit changes nothing");
+        }
+        if let Some(rules) = &update.rules {
+            let problems = rules.problems();
+            if !problems.is_empty() {
+                anyhow::bail!("the rules are not ready to save: {}", describe(&problems));
+            }
+        }
+        let response = self
+            .navidrome_send(
+                reqwest::Method::PUT,
+                &format!("/api/playlist/{}", escape::component(playlist_id)),
+                Some(update.to_wire()),
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(Self::playlist_refusal(response).await);
+        }
+        let value: serde_json::Value = response
+            .json()
+            .await
+            .context("navidrome answered no json for the saved playlist")?;
+        Ok(self.read_smart_playlist(&value)?)
+    }
+}
+
+#[async_trait]
+impl ServerShares for SubsonicClient {
+    /// A share link from Navidrome, the one already made for `id` when there is one.
+    async fn server_share(&self, _kind: MediaKind, id: &str) -> Result<String> {
+        if let Some(url) = self.kept_share(id).await {
+            return Ok(url);
+        }
+        self.client
+            .create_share(&[id], None, None)
+            .await
+            .map_err(bare)
+            .with_context(|| format!("cannot share {id}"))?
+            .into_iter()
+            .next()
+            .map(|share| share.url)
+            .filter(|url| !url.is_empty())
+            .with_context(|| format!("the server made no share for {id}"))
+    }
+}
+
+#[async_trait]
+impl RadioStations for SubsonicClient {
+    async fn radio_stations(&self) -> Result<Vec<RadioStation>> {
+        let stations = self
+            .client
+            .get_internet_radio_stations()
+            .await
+            .map_err(bare)
+            .context("cannot load the radio stations")?;
+        Ok(stations
+            .into_iter()
+            .map(|station| RadioStation {
+                id: station.id,
+                name: station.name,
+                address: station.stream_url,
+                homepage: station.home_page_url.filter(|url| !url.trim().is_empty()),
+                cover: None,
+            })
+            .collect())
+    }
+
+    async fn add_radio_station(&self, draft: &StationDraft) -> Result<()> {
+        self.client
+            .create_internet_radio_station(&draft.address, &draft.name, draft.homepage.as_deref())
+            .await
+            .map_err(bare)
+            .context("cannot add the radio station")
+    }
+
+    async fn edit_radio_station(&self, id: &str, draft: &StationDraft) -> Result<()> {
+        self.client
+            .update_internet_radio_station(
+                id,
+                &draft.address,
+                &draft.name,
+                draft.homepage.as_deref(),
+            )
+            .await
+            .map_err(bare)
+            .context("cannot change the radio station")
+    }
+
+    async fn remove_radio_station(&self, id: &str) -> Result<()> {
+        self.client
+            .delete_internet_radio_station(id)
+            .await
+            .map_err(bare)
+            .context("cannot remove the radio station")
     }
 }
 
@@ -1996,6 +2312,18 @@ fn cover_url_at(covers: &str, cover: &str, size: CoverSize) -> Option<String> {
         CoverSize::Full => String::new(),
     };
     Some(format!("{covers}&id={id}{sized}"))
+}
+
+/// Shrinks the final size parameter on a cover URL built by this client, leaving room for wide
+/// pictures and preserving the signature. Returns `None` if no smaller size applies.
+pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
+    let (base, size) = url.rsplit_once("&size=")?;
+    let (signed, id) = base.rsplit_once("&id=")?;
+    if id.is_empty() || id.contains('&') || !signed.contains("/rest/getCoverArt?") {
+        return None;
+    }
+    let side = music::cover::fitted_thumbnail_side(edge, size.parse().ok()?)?;
+    Some(format!("{base}&size={side}"))
 }
 
 fn source_genre(source: SourceGenre) -> Genre {
@@ -2477,7 +2805,7 @@ mod tests {
         let artist = client.artist("ar-1").await.unwrap();
 
         assert_eq!(artist.top_tracks.len(), 1);
-        assert_eq!(artist.top_tracks[0].id.as_deref(), Some("s-in"));
+        assert_eq!(artist.top_tracks[0].provider_id(), Some("s-in"));
         assert_eq!(artist.albums.len(), 1);
         assert_eq!(artist.albums[0].id, "al-in");
         let asked = stub.asked();

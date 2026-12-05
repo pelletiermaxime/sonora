@@ -411,7 +411,7 @@ settings-lyrics-for-local-files-detail = Gunakan metadata dari file lokal untuk 
 settings-artwork-for-local-files = Sampul untuk file lokal
 settings-artwork-for-local-files-detail = Gunakan metadata dari file lokal untuk mencari sampul di Deezer bagi status Discord Anda
 settings-discord-upload-covers = Unggah sampul
-settings-discord-upload-covers-detail = Unggah sampul dari server Anda atau file lokal ke uguu.se selama 3 jam agar status Anda menampilkan gambar tersebut, bukan gambar yang ditemukan di internet
+settings-discord-upload-covers-detail = Unggah sampul dari server Anda atau file lokal ke covers.sonorahq.org selama 3 jam agar status Anda menampilkan gambar tersebut, bukan gambar yang ditemukan di internet
 settings-karaoke-lyrics = Karaoke
 settings-karaoke-lyrics-detail = Sorot lirik kata demi kata sesuai ketukan lagu jika tersedia
 settings-blur-lyrics = Buramkan baris tidak aktif
@@ -440,8 +440,7 @@ settings-lyrics-provider-jellyfin = Jellyfin
 settings-lyrics-provider-plex = Plex
 settings-lyrics-provider-spotify = Spotify
 settings-lyrics-provider-youtube = YouTube Music
-settings-lyrics-provider-apple-music = Apple Music
-settings-lyrics-provider-musixmatch = Musixmatch
+settings-lyrics-provider-lrc-red = lrc.red
 settings-lyrics-provider-lrclib = LRCLIB
 settings-lyrics-provider-kugou = Kugou
 settings-lyrics-provider-netease = NetEase
@@ -519,7 +518,7 @@ settings-team = Tim
 settings-role-lead-maintainer = Pemelihara Utama
 settings-role-maintainer = Pemelihara
 settings-role-contributor = Kontributor
-settings-notice = Hak cipta © 2026 Sonora Contributors. Sonora hadir tanpa jaminan apa pun. Ini adalah perangkat lunak bebas, dan Anda dipersilakan untuk mendistribusikannya kembali sesuai dengan ketentuan GNU General Public License versi 3 atau yang lebih baru. Sonora bersifat tidak resmi dan tidak berafiliasi dengan Spotify AB.
+settings-notice = Hak cipta © 2026 Sonora Contributors. Sonora hadir tanpa jaminan apa pun. Ini adalah perangkat lunak bebas, dan Anda dipersilakan untuk mendistribusikannya kembali sesuai dengan ketentuan GNU General Public License versi 3 atau yang lebih baru. Sonora adalah klien tidak resmi.
 
 # themes
 theme-system = Sistem
@@ -603,3 +602,13 @@ settings-downloading = Mengunduh…
 settings-installing = Memasang…
 
 settings-space-used = Ruang terpakai
+
+settings-update-metadata = Perbarui metadata
+settings-update-metadata-tooltip = Hanya memperbarui lagu yang tanggal diubahnya telah berubah
+settings-rescan-tooltip = Pindai ulang koleksi secara penuh
+settings-team-others = { $count ->
+   *[other] dan { $count } kontributor lainnya
+}
+settings-radio-stations = Stasiun radio
+settings-radio-stations-detail = Radio internet yang dapat didengarkan melalui alamat streaming-nya. Setelah ditambahkan, Radio akan tampil di bilah sisi
+settings-radio-stations-none = Belum ada stasiun

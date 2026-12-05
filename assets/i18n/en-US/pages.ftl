@@ -89,13 +89,46 @@ artist-favorite-songs-count = { $count ->
    *[other] { $count } songs in your Favorites
 }
 artist-releases = Releases
+release-countdown-heading = Release countdown
+release-countdown-left =
+    Out in { $days ->
+        [one] { $days } day
+       *[other] { $days } days
+    }, { $hours ->
+        [one] { $hours } hour
+       *[other] { $hours } hours
+    }, { $minutes ->
+        [one] { $minutes } minute
+       *[other] { $minutes } minutes
+    } and { $seconds ->
+        [one] { $seconds } second
+       *[other] { $seconds } seconds
+    }
+release-countdown-days = { $count ->
+        [one] Day
+       *[other] Days
+    }
+release-countdown-hours = { $count ->
+        [one] Hour
+       *[other] Hours
+    }
+release-countdown-minutes = { $count ->
+        [one] Minute
+       *[other] Minutes
+    }
+release-countdown-seconds = { $count ->
+        [one] Second
+       *[other] Seconds
+    }
 artist-filter-all = All
 artist-filter-singles = Singles
 artist-filter-eps = EPs
 artist-appears-on = Appears on
 album-also-like = You might also like
-album-tab-artists = Artists
+album-more-by = More by { $artist }
+album-similar-artists = Similar artists
 album-label = ℗ { $label }
+album-disc = Disc { $number }
 
 # user profile page
 user-eyebrow = Profile
@@ -123,6 +156,7 @@ home-collection-albums = Albums from your collection
 # powerbar (quick search)
 powerbar-title = Quick search
 powerbar-open = Open
+powerbar-queue = Queue
 powerbar-song = Go to song
 
 # search page
@@ -138,6 +172,7 @@ search-no-matches = No matches
 search-results = Results
 search-artists = Artists
 search-albums-playlists = Albums & playlists
+search-songs-stations = Songs & radio stations
 search-tag = { $kind } ·
 search-saved =
     { $count ->
@@ -192,9 +227,28 @@ tags-disc = Disc number
 tags-disc-total = Discs in release
 tags-album = Album
 tags-album-artist = Album artist
+tags-album-artists = Album artists
 tags-year = Year
 tags-genre = Genre
 tags-composer = Composer
 tags-publisher = Publisher
 tags-isrc = ISRC
 tags-comment = Comment
+
+# New releases
+releases-eyebrow = From artists you follow
+releases-checking = Checking { $done } of { $total } artists
+releases-filters = Release types
+releases-filter-albums = Albums
+releases-filter-singles = Singles and EPs
+releases-filter-compilations = Compilations
+releases-filter-appears-on = Appears on
+releases-empty = No releases from the artists you follow in this period.
+releases-no-artists = Follow artists to see their new releases here.
+releases-filtered = No releases of these types.
+releases-not-loaded = New releases could not be loaded.
+releases-load-more = Load more
+releases-unsupported = This service doesn't support New Releases yet.
+releases-guest = New Releases is unavailable in guest mode. Without a signed-in account, Sonora can't see which artists you follow.
+releases-offline = Reconnect to finish loading new releases.
+releases-incomplete = Some artists' releases could not be loaded.

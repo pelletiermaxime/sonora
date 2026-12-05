@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use crate::chrome::tools::{self, Sliders};
-use crate::chrome::{Chrome, Searchable, Toolbar, Tooled};
+use crate::chrome::{Chrome, Searchable, Tool, Toolbar, Tooled};
 use crate::shared::menus::{ItemMenu, liked_menu, new_playlist_menu};
 use crate::shared::playlist_editor::{Edit, PlaylistEditor};
 
@@ -18,7 +18,8 @@ use gpui::{
     ScrollHandle, SharedString, WeakEntity, Window, div, point, px, relative,
 };
 use i18n::t;
-use music::{Arrival, Shape, Track};
+use music::features::SongArrival;
+use music::{Arrival, Shape, Track, TrackId};
 use router::{Destination, LibraryTab, navigate};
 use state::{
     Addition, AppSettings, DownloadsChanged, Library, LibraryPart, LibraryState, Network, Origin,
@@ -37,7 +38,7 @@ use crate::shared::pins::Pinned as _;
 use crate::shared::tracks::{
     self, PlaybackStatus, SONGS_COLUMNS, TrackField, TrackSource, Tracks, playback_status,
 };
-use crate::shared::{cards, cells, local, page, trouble};
+use crate::shared::{cards, cells, local, page, text, trouble};
 use albums::{AlbumField, AlbumSource};
 use artists::{ArtistField, ArtistSource};
 use playlists::{PlaylistField, PlaylistSource};
@@ -189,8 +190,9 @@ impl Tracks for ShelfTracks {
         Sonora::global(cx)
             .session
             .read(cx)
-            .capabilities_of(Shelf::Streaming)
-            .song_arrival
+            .features_of(Shelf::Streaming)
+            .get::<SongArrival>()
+            .map(|arrival| arrival.0)
     }
 
     /// A streaming song shows no date when its provider dates none of its songs, even once a
@@ -198,15 +200,14 @@ impl Tracks for ShelfTracks {
     fn added_at(&self, track: &Track, cx: &App) -> Option<i64> {
         let streaming = track
             .id
-            .as_deref()
-            .is_some_and(|id| Shelf::of(id) == Shelf::Streaming);
+            .as_ref()
+            .is_some_and(|id| Shelf::of_track(id) == Shelf::Streaming);
         let undated = streaming
             && Sonora::global(cx)
                 .session
                 .read(cx)
-                .capabilities_of(Shelf::Streaming)
-                .song_arrival
-                .is_some();
+                .features_of(Shelf::Streaming)
+                .has::<SongArrival>();
         match undated {
             true => None,
             false => track.added_at,
@@ -229,12 +230,23 @@ pub struct LibraryView {
     duration: Cell<Option<(u64, Duration)>>,
     section: Section,
     views: [Mode; 4],
+    /// The mode the view toggle last offered to leave. A section without a grid keeps it, so
+    /// the toggle folds away with the icon it showed rather than swapping it on the way out.
+    toggled: Cell<Mode>,
     width: Pixels,
     card_columns: usize,
     card_tile: Pixels,
     card_heading: Pixels,
     card_rows: Rc<[DeckRow]>,
     cards_dirty: bool,
+    /// The tables, by section slot, whose rows changed since they were last read. Only the
+    /// shown section reads its rows again, and the others wait until they are shown.
+    stale: [bool; 4],
+    /// What the filter field holds, and the tables, by section slot, that have not been
+    /// filtered by it yet. Only the shown section filters as the listener types, and the others
+    /// catch up when they are shown.
+    query: String,
+    unqueried: [bool; 4],
     /// The album cards drawn as views of their own, shared with the deck that draws them.
     album_tiles: Rc<RefCell<AlbumTiles>>,
     card_scrollbar: Entity<Scrollbar>,
@@ -272,7 +284,6 @@ impl LibraryView {
 
         let id = cx.entity_id();
         let scrollbar = cx.new(|_| Scrollbar::new(ScrollHandle::new()).watching(id));
-        let scroll = scrollbar.read(cx).scroll().clone();
 
         let songs = cx.new(|cx| {
             let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(id));
@@ -301,7 +312,7 @@ impl LibraryView {
             if let Some(sorting) = sorting {
                 delegate.set_sorting(sorting, cx);
             }
-            TableState::new(delegate, cx).follow(scroll.clone())
+            TableState::new(delegate, cx).follow(&scrollbar, cx)
         });
         let albums = cx.new(|cx| {
             let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(id));
@@ -315,7 +326,7 @@ impl LibraryView {
             if let Some(sorting) = sorting {
                 delegate.set_sorting(sorting, cx);
             }
-            TableState::new(delegate, cx).follow(scroll.clone())
+            TableState::new(delegate, cx).follow(&scrollbar, cx)
         });
         let playlists = cx.new(|cx| {
             let source = PlaylistSource::shelved(library.clone(), playback.clone());
@@ -327,7 +338,7 @@ impl LibraryView {
             if let Some(sorting) = sorting {
                 delegate.set_sorting(sorting, cx);
             }
-            TableState::new(delegate, cx).follow(scroll.clone())
+            TableState::new(delegate, cx).follow(&scrollbar, cx)
         });
         let artists = cx.new(|cx| {
             let source = ArtistSource::shelved(library.clone(), playback.clone());
@@ -339,12 +350,11 @@ impl LibraryView {
             if let Some(sorting) = sorting {
                 delegate.set_sorting(sorting, cx);
             }
-            TableState::new(delegate, cx).follow(scroll)
+            TableState::new(delegate, cx).follow(&scrollbar, cx)
         });
 
         cx.observe(&library, |this, _, cx| {
             this.rebuild(cx);
-            this.restore(cx);
             cx.notify();
         })
         .detach();
@@ -353,12 +363,8 @@ impl LibraryView {
         let downloads = Sonora::global(cx).downloads.clone();
         cx.subscribe(&downloads, |this, _, _: &DownloadsChanged, cx| {
             let kept = Network::offline(cx);
-            for table in this.tables() {
-                if kept || table.narrowed(cx) {
-                    table.rebuild(cx);
-                }
-            }
-            this.cards_dirty = true;
+            let stale = Section::ALL.map(|section| kept || this.table(section).narrowed(cx));
+            this.invalidate(stale, cx);
             cx.notify();
         })
         .detach();
@@ -398,9 +404,8 @@ impl LibraryView {
             // on a saved shelf the list is the favorites, so removing one of its rows unstars it
             TableEvent::Removed => {
                 if this.library.read(cx).shape(Shelf::Streaming) == Shape::Saved {
-                    let streaming = |track: &Track| {
-                        track.id.as_deref().is_some_and(|id| !Shelf::of(id).local())
-                    };
+                    let streaming =
+                        |track: &Track| track.id.as_ref().is_some_and(|id| !id.is_local());
                     tracks::drop_picked_if(&this.songs, streaming, cx);
                 }
             }
@@ -457,12 +462,16 @@ impl LibraryView {
             duration: Cell::new(None),
             section: Section::Songs,
             views,
+            toggled: Cell::new(Mode::Grid),
             width,
             card_columns: 0,
             card_tile: Pixels::ZERO,
             card_heading: Pixels::ZERO,
             card_rows: Rc::from([]),
             cards_dirty: true,
+            stale: [false; 4],
+            query: String::new(),
+            unqueried: [false; 4],
             album_tiles: Rc::new(RefCell::new(AlbumTiles::new("library-album"))),
             card_scrollbar,
             scrollbar,
@@ -539,9 +548,10 @@ impl LibraryView {
         page::store(&self.settings.clone(), self.table(section), key, key, cx);
     }
 
-    /// Fills filter axes the storage names but the tables have not narrowed yet. This runs at
-    /// construction and whenever the library reloads, so a range saved before its rows arrived
-    /// still lands once the bounds are known.
+    /// Fills filter axes the storage names but the tables have not narrowed yet, for every
+    /// section at construction. `freshen` does it again for a section whenever it reads that
+    /// section's rows, so a range saved before its rows arrived still lands once the bounds are
+    /// known.
     fn restore(&mut self, cx: &mut Context<Self>) {
         for section in Section::ALL {
             let key = section.key();
@@ -670,6 +680,25 @@ impl LibraryView {
         });
     }
 
+    /// Deals the Random sort of songs, albums and artists a new order, so a refresh of the page
+    /// reshuffles them.
+    pub fn reshuffle(&mut self, cx: &mut Context<Self>) {
+        self.songs.update(cx, |table, cx| {
+            table.delegate_mut().source_mut().reshuffle();
+            table.rebuild(cx);
+        });
+        self.albums.update(cx, |table, cx| {
+            table.delegate_mut().source_mut().reshuffle();
+            table.rebuild(cx);
+        });
+        self.artists.update(cx, |table, cx| {
+            table.delegate_mut().source_mut().reshuffle();
+            table.rebuild(cx);
+        });
+        self.cards_dirty = true;
+        cx.notify();
+    }
+
     pub fn select(&mut self, section: Section, cx: &mut Context<Self>) {
         if self.section != section {
             self.scrollbar
@@ -679,6 +708,7 @@ impl LibraryView {
             self.cards_dirty = true;
         }
         self.section = section;
+        self.freshen(cx);
         if self.mode() == Mode::List {
             self.table(section).set_width(self.width, cx);
         }
@@ -868,11 +898,7 @@ impl LibraryView {
             let source = state.delegate().source();
             rows.iter()
                 .filter_map(|&row| source.at(row, cx))
-                .filter(|artist| {
-                    session
-                        .capabilities_of(Shelf::of(&artist.id))
-                        .follow_artists
-                })
+                .filter(|artist| session.client_of(Shelf::of(&artist.id)).is_some())
                 .collect()
         };
         if artists.is_empty() {
@@ -924,11 +950,46 @@ impl LibraryView {
         }
     }
 
+    /// Marks every table's rows as out of date after the library changed. See `invalidate`.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.invalidate([true; 4], cx);
+    }
+
+    /// Marks the tables `stale` picks, by section slot, as out of date. The shown section reads
+    /// its rows again at once while the library page is on screen, and every other table waits
+    /// for `freshen` to meet it, so a like does not sort four lists nobody is looking at.
+    fn invalidate(&mut self, stale: [bool; 4], cx: &mut Context<Self>) {
         self.cards_dirty = true;
-        for table in self.tables() {
-            table.rebuild(cx);
+        for section in Section::ALL {
+            self.stale[section.slot()] |= stale[section.slot()];
         }
+        if matches!(
+            router::trail(cx).read(cx).current(),
+            Destination::Library(_)
+        ) {
+            self.freshen(cx);
+        }
+    }
+
+    /// Reads the shown section's rows again if they changed since it last did, then fills the
+    /// filters its storage names, whose bounds may only now be known.
+    fn freshen(&mut self, cx: &mut Context<Self>) {
+        let section = self.section;
+        if std::mem::take(&mut self.unqueried[section.slot()]) {
+            self.cards_dirty = true;
+            self.table(section).set_query(&self.query, cx);
+        }
+        if !std::mem::take(&mut self.stale[section.slot()]) {
+            return;
+        }
+        self.cards_dirty = true;
+        self.table(section).rebuild(cx);
+        page::restore(
+            &self.settings.clone(),
+            self.table(section),
+            section.key(),
+            cx,
+        );
     }
 
     /// Whether the shown section is still loading its first rows, the one time the page draws
@@ -953,7 +1014,7 @@ impl LibraryView {
         Scroller::new("library-cards", &self.card_scrollbar)
             .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
             .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
-            .px(crate::chrome::Chrome::margin(window, cx))
+            .map(|page| crate::chrome::Chrome::sides(Pixels::ZERO, window, cx).pad(page))
             .py(inset)
             .child(
                 div()
@@ -1045,7 +1106,7 @@ impl LibraryView {
         Scroller::new("library-cards", &self.card_scrollbar)
             .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
             .top_inset(crate::chrome::Chrome::sheet_corners(cx).top_right)
-            .px(crate::chrome::Chrome::margin(window, cx))
+            .map(|page| crate::chrome::Chrome::sides(Pixels::ZERO, window, cx).pad(page))
             .pt(lead)
             .pb(inset)
             .child(
@@ -1140,7 +1201,7 @@ impl LibraryView {
         let view = self.me.clone();
         let total = listing.read(cx).delegate().row_count();
         let local = listing.read(cx).delegate().source().marks_local(cx)
-            && track.id.as_deref().is_some_and(|id| Shelf::of(id).local());
+            && track.id.as_ref().is_some_and(TrackId::is_local);
         let id: ElementId = match &track.id {
             Some(id) => SharedString::from(format!("library-track-{id}")).into(),
             None => ("library-track", display).into(),
@@ -1261,6 +1322,7 @@ impl LibraryView {
 
 impl Render for LibraryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.freshen(cx);
         self.resize(window, cx);
         self.album_tiles.borrow_mut().sweep();
 
@@ -1307,14 +1369,14 @@ impl Render for LibraryView {
         let section = self.section;
         let note = self.note(cx);
         let content = match (self.section, mode) {
-            _ if self.unconfigured(cx) => local::unconfigured("configure-local-folder")
-                .size_full()
-                .into_any_element(),
+            _ if self.unconfigured(cx) => {
+                local::unconfigured("configure-local-folder", cx).into_any_element()
+            }
             (section, Mode::List) if section.listing() => {
                 Scroller::new("library-page", &self.scrollbar)
                     .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
                     .top_inset(page::below_head(window, cx))
-                    .px(crate::chrome::Chrome::margin(window, cx))
+                    .map(|page| crate::chrome::Chrome::sides(Pixels::ZERO, window, cx).pad(page))
                     .pt(inset)
                     .pb(inset)
                     .child(div().px(inset).child(self.header(cx)))
@@ -1325,7 +1387,7 @@ impl Render for LibraryView {
             (_, Mode::List) => Scroller::new("library-page", &self.scrollbar)
                 .bottom_inset(crate::chrome::Chrome::track_bottom(cx))
                 .top_inset(page::below_head(window, cx))
-                .px(crate::chrome::Chrome::margin(window, cx))
+                .map(|page| crate::chrome::Chrome::sides(Pixels::ZERO, window, cx).pad(page))
                 .when(framed, |this| this.pt(inset))
                 .pb(inset)
                 .child(self.listed(framed, cx))
@@ -1333,7 +1395,9 @@ impl Render for LibraryView {
                 .into_any_element(),
             (_, Mode::Grid) if note.is_none() && self.waiting(cx) => self.pending_cards(window, cx),
             (_, Mode::Grid) => match note {
-                Some(note) => note.size_full().into_any_element(),
+                Some(note) => crate::chrome::Chrome::sides(Pixels::ZERO, window, cx)
+                    .pad(note.size_full())
+                    .into_any_element(),
                 None => self.cards(window, cx),
             },
         };
@@ -1360,11 +1424,16 @@ impl Render for LibraryView {
 }
 
 impl Searchable for LibraryView {
+    /// Filters the shown section at once and leaves the others to `freshen`, so a keystroke
+    /// filters and sorts one list rather than all four.
     fn search(&mut self, query: &str, cx: &mut Context<Self>) {
         self.cards_dirty = true;
-        for table in self.tables() {
-            table.set_query(query, cx);
+        query.clone_into(&mut self.query);
+        let shown = self.section;
+        for section in Section::ALL {
+            self.unqueried[section.slot()] = section != shown;
         }
+        self.table(shown).set_query(query, cx);
         cx.notify();
     }
 
@@ -1410,13 +1479,14 @@ impl Tooled for LibraryView {
         self.toolbar.clone()
     }
 
-    fn tools(&self, cx: &App) -> Vec<AnyElement> {
+    fn tools(&self, cx: &App) -> Vec<Tool> {
         let filtered = self.me.clone();
         let sorted = self.me.clone();
         let viewed = self.me.clone();
 
         let created = self.me.clone();
-        let create = (self.section == Section::Playlists).then(|| {
+        let create = Tool::new(
+            "new-playlist",
             Button::new("new-playlist")
                 .icon("icons/plus.svg")
                 .tooltip("menu-new-playlist")
@@ -1426,42 +1496,44 @@ impl Tooled for LibraryView {
                     created
                         .update(cx, |view, cx| view.create_playlist(window, cx))
                         .ok();
-                })
-                .into_any_element()
-        });
+                }),
+        )
+        .shown(self.section == Section::Playlists);
 
-        let mut tools = Vec::new();
-        tools.extend(create);
         let switchable = !self.section.listing();
-        tools.extend(switchable.then(|| {
-            tools::views(&self.popovers, self.mode(), move |mode, cx| {
-                viewed.update(cx, |view, cx| view.set_mode(mode, cx)).ok();
-            })
-        }));
+        if switchable {
+            self.toggled.set(self.mode());
+        }
+        let views = tools::views(&self.popovers, self.toggled.get(), move |mode, cx| {
+            viewed.update(cx, |view, cx| view.set_mode(mode, cx)).ok();
+        })
+        .shown(switchable);
+
         // A section keeps its funnel while anything is narrowed, even once the axes have gone
         // with the rows, or an empty result would lock the filter that emptied it in place.
         let table = self.table(self.section);
         let filters = table.filters(cx);
-        if !filters.is_empty() || table.narrowed(cx) {
-            tools.push(tools::filters(
-                &self.popovers,
-                &self.sliders[self.section.slot()],
-                filters,
-                move |change, cx| {
-                    filtered.update(cx, |view, cx| view.filter(change, cx)).ok();
-                },
-                cx,
-            ));
-        }
-        tools.push(tools::sorts(
+        let narrowable = !filters.is_empty() || table.narrowed(cx);
+        let filters = tools::filters(
+            &self.popovers,
+            &self.sliders[self.section.slot()],
+            filters,
+            move |change, cx| {
+                filtered.update(cx, |view, cx| view.filter(change, cx)).ok();
+            },
+            cx,
+        )
+        .shown(narrowable);
+
+        let sorts = tools::sorts(
             &self.popovers,
             self.sorts(cx),
             move |key, cx| {
                 sorted.update(cx, |view, cx| view.set_sort(key, cx)).ok();
             },
             cx,
-        ));
-        tools
+        );
+        vec![create, views, filters, sorts]
     }
 }
 
@@ -1560,6 +1632,17 @@ fn deck_lead(rows: &[DeckRow], inset: Pixels, window: &Window) -> Pixels {
 
 fn deck_gap(window: &Window) -> Pixels {
     snapped(window.rem_size() * 1.5, window)
+}
+
+/// Sorts `rows` by the text `pick` reads off each item, without case, in `direction`. Each text
+/// is folded once rather than in every comparison, and rows of equal text keep their order, as
+/// a comparison sort by `folded` does.
+fn sort_folded<T>(rows: &mut [usize], direction: Sort, items: Joined<'_, T>, pick: fn(&T) -> &str) {
+    let key = |row: &usize| text::fold(items.get(*row).map(pick).unwrap_or_default());
+    match direction {
+        Sort::Ascending => rows.sort_by_cached_key(key),
+        Sort::Descending => rows.sort_by_cached_key(|row| std::cmp::Reverse(key(row))),
+    }
 }
 
 fn deck_heights(rows: &[DeckRow], tile: Pixels, heading: Pixels) -> Vec<Pixels> {

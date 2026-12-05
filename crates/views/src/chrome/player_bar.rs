@@ -67,8 +67,9 @@ const MINIMAL_GAP: f32 = 1.25;
 /// of the cover metric.
 const MINIMAL_MIDDLE: f32 = 1.3;
 /// How far below what stands over it the middle of the slim seek line stands, and as far again
-/// the row's content runs on below it, in pads.
-const LINE_DROP: f32 = 0.5;
+/// the row's content runs on below it, in pads. The line's hit area reaches no higher, so it
+/// never covers the artist link over it.
+pub(crate) const LINE_DROP: f32 = 0.5;
 /// The space inside the minimal bar above its content and below it, in pads.
 const MINIMAL_INSET: f32 = 1.;
 /// How far the island keeps from the sheet's sides and the window's foot, in pads.
@@ -76,7 +77,7 @@ const ISLAND_CLEAR: f32 = 1.5;
 /// The widest the island grows in every layout, so it stays a pill on a wide sheet rather than a
 /// bar.
 const ISLAND_MAX: f32 = 800.;
-/// The width of the line along the top of a see-through bar, the same as its `border_t_1`.
+/// The width of the line drawn along the top of a see-through bar, which takes no room.
 const EDGE: Pixels = px(1.);
 /// How tall the seek bar's hit area stands, in pads, as `ui::Scrubber` lays it out. Its line
 /// sits in the middle of it.
@@ -841,14 +842,15 @@ impl PlayerBar {
             },
         )
         // Glass over the page needs an edge, while an opaque bar is chrome that the sheet's own
-        // edge already parts from the page. The border only keeps the line's room and the line
-        // is a child drawn before the bar's content, since gpui paints a border over children
-        // and it would cut through the volume bubble that rises past the top of a compact bar.
+        // edge already parts from the page. The line is a child drawn before the bar's content
+        // rather than a border, since gpui paints a border over children and it would cut through
+        // the volume bubble that rises past the top of a compact bar. It takes no room, so the
+        // bar's content sits where it does on an opaque bar.
         .when(transparent && !island, |this| {
-            this.border_t_1().child(
+            this.child(
                 div()
                     .absolute()
-                    .top(-EDGE)
+                    .top_0()
                     .left_0()
                     .right_0()
                     .h(EDGE)
@@ -1015,13 +1017,12 @@ impl PlayerBar {
         }
     }
 
-    /// Sets the slim seek line under what stands over it. The seek bar's hit area stands taller
-    /// than its line, which sits in the middle of it, and overlaps what stands over it and the
-    /// bar's inset by as much on either side, so in the flow it takes only `LINE_DROP` above the
-    /// line's middle and as much below.
+    /// Sets the slim seek line under what stands over it. The seek bar's hit area reaches only
+    /// `LINE_DROP` above the line's middle but further below it, where it overlaps the bar's
+    /// inset, so in the flow it takes `LINE_DROP` on either side of the line's middle.
     fn slim_line(seek: impl IntoElement, cx: &App) -> Div {
         let overlap = cx.theme().metrics.pad * (SEEK_HIT / 2. - LINE_DROP);
-        div().flex_none().w_full().my(-overlap).child(seek)
+        div().flex_none().w_full().mb(-overlap).child(seek)
     }
 }
 

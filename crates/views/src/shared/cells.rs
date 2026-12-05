@@ -6,8 +6,9 @@ use std::time::Duration;
 use gpui::accesskit::Role;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Div, ElementId, Entity, Hsla, MouseButton, MouseDownEvent, Pixels,
-    SharedString, Stateful, Task, Window, div, px, relative, rems, svg,
+    AnyElement, App, Context, Div, ElementId, Entity, HighlightStyle, Hsla, MouseButton,
+    MouseDownEvent, Pixels, SharedString, Stateful, StyledText, Task, Window, div, px, relative,
+    rems, svg,
 };
 use i18n::t;
 use music::{ArtistRef, Contributor, SavedArtist};
@@ -15,7 +16,7 @@ use router::{Destination, Link as _, navigate};
 use state::{Playback, Sonora};
 use ui::{
     ActiveTheme as _, Artwork, Avatar, Badge, Cell, InlineLink, InlineLinks, Pin, PinKind,
-    Pinnable, ROW_GROUP, STACKED_LEADING, Text, Theme, clock, tabular,
+    Pinnable, ROW_GROUP, STACKED_LEADING, Tails as _, Text, Theme, clock, tabular,
 };
 
 use crate::chrome::Chrome;
@@ -221,8 +222,6 @@ pub(crate) fn transport<F>(cell: &Cell<F>, resting: AnyElement, hover: Transport
                 .child(
                     div()
                         .id(("transport", cell.row))
-                        .role(Role::Button)
-                        .aria_label(label)
                         .absolute()
                         .top_0()
                         .left_0()
@@ -236,7 +235,7 @@ pub(crate) fn transport<F>(cell: &Cell<F>, resting: AnyElement, hover: Transport
                         .child(Glyph { icon, color })
                         .when_else(
                             enabled,
-                            |this| this.cursor_pointer(),
+                            |this| this.role(Role::Button).aria_label(label).cursor_pointer(),
                             |this| this.cursor_not_allowed(),
                         )
                         .when_some(press, |this, press| {
@@ -472,10 +471,13 @@ pub(crate) fn count(value: u64) -> SharedString {
 }
 
 /// A track's title with its badges, and `under` on a second, smaller line when the table folded
-/// a column under the title.
+/// a column under the title. `subtitle` is the byte offset where a subtitle starts in `value`
+/// and the style it is drawn in.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn title<F>(
     cell: &Cell<F>,
     value: impl Into<SharedString>,
+    subtitle: Option<(usize, HighlightStyle)>,
     color: Option<Hsla>,
     explicit: Option<SharedString>,
     under: Option<AnyElement>,
@@ -489,7 +491,15 @@ pub(crate) fn title<F>(
         .aria_label(value.clone())
         .min_w_0()
         .truncate()
-        .child(value);
+        .tails()
+        .child(
+            match subtitle.filter(|(at, _)| value.is_char_boundary(*at)) {
+                Some((at, faint)) => {
+                    StyledText::new(value.clone()).with_highlights([(at..value.len(), faint)])
+                }
+                None => StyledText::new(value),
+            },
+        );
 
     let top = match under.is_some() {
         // the line is exactly as tall as its text, so a badge or the heart button beside the title

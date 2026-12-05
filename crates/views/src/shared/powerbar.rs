@@ -6,7 +6,8 @@ use gpui::{
     point, px,
 };
 use i18n::t;
-use input::{POWERBAR_CONTEXT, PowerbarDetails};
+use input::{POWERBAR_CONTEXT, PowerbarDetails, PowerbarQueue};
+use music::TrackId;
 use router::{Destination, navigate};
 use state::{Hit, Origin, Playback, Search};
 use ui::{
@@ -16,6 +17,8 @@ use ui::{
 };
 
 use crate::screens::search::hit_card;
+use crate::shared::cards::track_status;
+use crate::shared::station_menu::tune_all;
 use crate::shared::tracks::{PlaybackStatus, playback_status};
 use crate::shared::trouble;
 
@@ -322,6 +325,21 @@ impl Powerbar {
         self.close(window, cx);
     }
 
+    /// Shift+Enter: queues the chosen song. Other results have nothing to queue.
+    fn queue(&mut self, _: &PowerbarQueue, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hit) = self.target() else {
+            return;
+        };
+        let Hit::Song(track) = &hit else {
+            return;
+        };
+        let track = track.as_ref().clone();
+        hit.remember(cx);
+        self.playback
+            .update(cx, |playback, cx| playback.enqueue(track, cx));
+        self.close(window, cx);
+    }
+
     /// Whether the panel lists the search history rather than answers to a query.
     fn recalling(&self, cx: &App) -> bool {
         self.input.read(cx).text().trim().is_empty()
@@ -341,17 +359,20 @@ impl Powerbar {
     /// Whether `hit` is what plays right now, which turns its play button into pause.
     fn playing(&self, hit: &Hit, cx: &App) -> bool {
         match hit {
-            Hit::Song(track) => {
-                track.id.is_some()
-                    && track.id == self.playback_status.0
-                    && self.playback_status.1 == Some(true)
+            Hit::Song(_) | Hit::Station(_) => {
+                self.current(hit) && self.playback_status.1 == Some(true)
             }
             _ => origin_of(hit).is_some_and(|origin| self.playback.read(cx).engaged(&origin, cx)),
         }
     }
 
+    /// Whether `hit` is the song or station loaded in the player now, playing or paused.
+    fn current(&self, hit: &Hit) -> bool {
+        playable(hit).is_some_and(|id| Some(id) == self.playback_status.0)
+    }
+
     /// The card for one result, marked when the keyboard cursor rests on it and tinted when it
-    /// is the song playing now.
+    /// is the song or station playing now.
     fn hit_row(
         &self,
         hit: &Hit,
@@ -362,10 +383,7 @@ impl Powerbar {
         cx: &App,
     ) -> Card {
         let chosen = self.selected() == Some(item_idx);
-        let current = match hit {
-            Hit::Song(track) => track.id.is_some() && track.id == self.playback_status.0,
-            _ => false,
-        };
+        let current = self.current(hit);
 
         hit_card(hit, item_idx, true, current, cx)
             .chosen(chosen)
@@ -468,14 +486,14 @@ impl Powerbar {
 
     /// The row of key hints along the foot of the panel.
     /// The Enter hint names what Enter does to the result it would act on, or says it searches
-    /// when the cursor is in the field. The Ctrl+Enter hint shows only for a song, since for
-    /// anything else Enter already opens it.
+    /// when the cursor is in the field. The other two hints show only for a song, which is what
+    /// they queue and open.
     fn hints(&self, cx: &App) -> impl IntoElement {
         let theme = cx.theme();
         let target = self.target();
         let song = matches!(target, Some(Hit::Song(_)));
         let enter = match target {
-            Some(Hit::Song(_)) => t!("common-play"),
+            Some(Hit::Song(_) | Hit::Station(_)) => t!("common-play"),
             Some(_) => t!("powerbar-open"),
             None => t!("search-submit"),
         };
@@ -508,8 +526,12 @@ impl Powerbar {
                     "secondary-enter",
                     t!("powerbar-song"),
                 ))
+                .child(hint(
+                    "powerbar-hint-queue",
+                    "shift-enter",
+                    t!("powerbar-queue"),
+                ))
             })
-            .child(hint("powerbar-hint-close", "escape", t!("common-dismiss")))
     }
 }
 
@@ -676,6 +698,7 @@ impl Render for Powerbar {
                     .on_action(cx.listener(Self::select_next))
                     .on_action(cx.listener(Self::select_previous))
                     .on_action(cx.listener(Self::activate))
+                    .on_action(cx.listener(Self::queue))
                     .on_action(cx.listener(Self::details))
                     .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                         cx.stop_propagation();
@@ -703,7 +726,7 @@ fn navigate_hit(hit: &Hit, cx: &mut App) {
     match hit {
         Hit::Song(track) => {
             if let Some(id) = &track.id {
-                navigate(Destination::Song(SharedString::from(id.clone())), cx);
+                navigate(Destination::Song(SharedString::from(id.to_string())), cx);
             }
         }
         Hit::Artist(artist) => {
@@ -720,26 +743,39 @@ fn navigate_hit(hit: &Hit, cx: &mut App) {
                 cx,
             );
         }
+        Hit::Station(_) => navigate(Destination::Radio, cx),
     }
 }
 
-/// The origin that playing `hit` starts, for every kind but a song, which starts a radio.
+/// The id of the track a song or station result plays, which the player reports while it is
+/// loaded.
+fn playable(hit: &Hit) -> Option<TrackId> {
+    match hit {
+        Hit::Song(track) => track.id.clone(),
+        Hit::Station(station) => station.track().id,
+        Hit::Artist(_) | Hit::Album(_) | Hit::Playlist(_) => None,
+    }
+}
+
+/// The origin that playing `hit` starts, for every kind but a song, which starts a radio, and a
+/// station, which tunes in.
 fn origin_of(hit: &Hit) -> Option<Origin> {
     match hit {
-        Hit::Song(_) => None,
+        Hit::Song(_) | Hit::Station(_) => None,
         Hit::Artist(artist) => Some(Origin::artist(artist.id.clone()?).named(artist.name.clone())),
         Hit::Album(album) => Some(Origin::album(album.id.clone()).named(album.name.clone())),
         Hit::Playlist(list) => Some(Origin::playlist(list.id.clone()).named(list.name.clone())),
     }
 }
 
-/// What Enter or a click on a row does: a song starts playing with its radio after it, and
-/// any other result opens its page. Either way the result moves to the top of the search
-/// history.
+/// What Enter or a click on a row does: a song starts playing with its radio after it, a station
+/// tunes in, and any other result opens its page. Either way the result moves to the top of the
+/// search history.
 fn enter_hit(hit: &Hit, playback: &Entity<Playback>, cx: &mut App) {
     hit.remember(cx);
     match hit {
         Hit::Song(track) => playback.update(cx, |playback, cx| playback.play_radio(track, cx)),
+        Hit::Station(station) => tune_all(&station.track(), cx),
         _ => navigate_hit(hit, cx),
     }
 }
@@ -748,6 +784,14 @@ fn enter_hit(hit: &Hit, playback: &Entity<Playback>, cx: &mut App) {
 /// otherwise. The result moves to the top of the search history.
 fn toggle_hit(hit: &Hit, playback: &Entity<Playback>, cx: &mut App) {
     hit.remember(cx);
+    if let Hit::Station(station) = hit {
+        let track = station.track();
+        match track_status(&track, playback, cx).0 {
+            true => playback.update(cx, |playback, cx| playback.toggle_play(cx)),
+            false => tune_all(&track, cx),
+        }
+        return;
+    }
     playback.update(cx, |playback, cx| match (hit, origin_of(hit)) {
         (Hit::Song(track), _) => {
             let current = track.id.is_some()

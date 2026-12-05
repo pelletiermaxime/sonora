@@ -13,9 +13,11 @@ use cli::wire::{
 };
 use futures::future;
 use gpui::{App, Context, Entity, Subscription, Task};
+use lyrics::romanize::{Romanizer, Scripts};
 use music::link::Linked;
 use music::{
     Found, Lyrics as Sheet, LyricsHit, MediaKind, MusicApi, MusicProvider, RadioSeed, Track,
+    TrackId,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -195,7 +197,7 @@ impl Control {
             Request::Provider(command) => return self.provider(command, reply, cx),
             Request::Search(query) => return self.search(query, reply, cx),
             Request::Session(command) => session(command, cx),
-            Request::Lyrics => Reply::Value(Value::Lyrics(lyrics(self.playback.read(cx), cx))),
+            Request::Lyrics => return lyrics(self.playback.read(cx), reply, cx),
             Request::Like(switch) => return self.like(switch, reply, cx),
             // a watch is answered as a stream, by `watch`, and never reaches here
             Request::Watch(_) => Reply::Failed(Failure::Malformed),
@@ -214,11 +216,11 @@ impl Control {
             reply.send(Reply::Failed(Failure::NoCurrentTrack)).ok();
             return;
         };
-        let Some(id) = track.id.as_deref() else {
+        let Some(id) = track.id.as_ref() else {
             reply.send(Reply::Failed(Failure::MissingTrackId)).ok();
             return;
         };
-        let shelf = Shelf::of(id);
+        let shelf = Shelf::of_track(id);
         if self.session.read(cx).client_of(shelf).is_none() {
             reply.send(Reply::Failed(Failure::Unsupported)).ok();
             return;
@@ -410,14 +412,14 @@ impl Control {
                     let task = cx.spawn(async move |this, cx| {
                         let fetched = join(fetch).await;
                         this.update(cx, |this, cx| {
-                            let wanted: HashSet<&str> =
-                                tracks.iter().map(String::as_str).collect();
+                            let wanted: HashSet<TrackId> =
+                                tracks.iter().map(TrackId::from).collect();
                             let rows = match fetched {
                                 Ok(tracks) => Some(
                                     tracks
                                         .into_iter()
                                         .filter_map(|track| track.id)
-                                        .filter(|track_id| wanted.contains(track_id.as_str()))
+                                        .filter(|track_id| wanted.contains(track_id))
                                         .collect::<Vec<_>>(),
                                 ),
                                 Err(error) => {
@@ -463,9 +465,12 @@ impl Control {
                 }
                 change => {
                     self.library.update(cx, |library, cx| match change {
-                        PlaylistCommand::Create { name, tracks, .. } => {
-                            library.create_playlist(name, Addition::Tracks(tracks), shelf, cx)
-                        }
+                        PlaylistCommand::Create { name, tracks, .. } => library.create_playlist(
+                            name,
+                            Addition::Tracks(typed(tracks)),
+                            shelf,
+                            cx,
+                        ),
                         PlaylistCommand::Rename { id, name } => {
                             library.rename_playlist(id, name, cx)
                         }
@@ -473,7 +478,7 @@ impl Control {
                             library.set_playlist_public(id, public, cx)
                         }
                         PlaylistCommand::AddTracks { id, tracks } => {
-                            library.add_tracks_to_playlist(id, Addition::Tracks(tracks), cx)
+                            library.add_tracks_to_playlist(id, Addition::Tracks(typed(tracks)), cx)
                         }
                         PlaylistCommand::Delete { id } => library.delete_playlist(id, cx),
                         PlaylistCommand::RemoveTracks { .. } | PlaylistCommand::List => {
@@ -710,6 +715,7 @@ impl Control {
             &[library.tracks()],
             &[library.albums()],
             &[library.playlists()],
+            &[],
             &catalog,
             &HashMap::new(),
             &query.text,
@@ -955,14 +961,20 @@ fn play(playback: &mut Playback, command: PlaybackCommand, cx: &mut Context<Play
     Reply::Done
 }
 
+/// The track ids a command names, read from their text.
+fn typed(ids: Vec<String>) -> Vec<TrackId> {
+    ids.into_iter().map(TrackId::from).collect()
+}
+
 /// A search hit as the command line lists it, or `None` for one with no link to act on, as an
-/// artist drawn from a track that names no id.
+/// artist drawn from a track that names no id or a radio station.
 fn wire_hit(hit: Hit, client: &dyn MusicApi) -> Option<wire::Hit> {
     let (kind, media, id, title, by, duration) = match hit {
+        Hit::Station(_) => return None,
         Hit::Song(track) => (
             Kind::Song,
             MediaKind::Track,
-            track.id?,
+            track.id?.to_string(),
             track.name,
             track.artists,
             Some(track.duration.as_secs()),
@@ -1059,8 +1071,8 @@ fn current(playback: &Playback, cx: &App) -> Option<Current> {
         }
     };
     let sonora = Sonora::global(cx);
-    let id = track.id.as_deref();
-    let provider = match id.is_some_and(|id| Shelf::of(id).local()) {
+    let id = track.id.as_ref();
+    let provider = match id.is_some_and(TrackId::is_local) {
         true => Some(LOCAL.to_owned()),
         false => sonora.session.read(cx).provider_slug().map(str::to_owned),
     };
@@ -1103,22 +1115,24 @@ fn queue_snapshot(playback: &Playback, cx: &App) -> QueueSnapshot {
     QueueSnapshot::bounded(previous, current, upcoming)
 }
 
-/// The lyrics of the current track as `sonora lyrics` prints them. It reads only what `Lyrics`
-/// already holds for the track shown, on the steered device when there is one, and never asks
-/// a source for anything.
-fn lyrics(playback: &Playback, cx: &App) -> wire::LyricsSnapshot {
+/// Sends the held lyrics at the current playback position, including on a steered device.
+/// The snapshot is built in the background because the CLI romanizes every supported script.
+fn lyrics(playback: &Playback, reply: oneshot::Sender<Reply>, cx: &App) {
     let sonora = Sonora::global(cx);
     let held = sonora.lyrics.read(cx);
     let at = match playback.steered(cx) {
         Some(steered) => steered.state.live_position(),
         None => playback.live_position(),
     };
-    lyrics_snapshot(
-        held.state(),
-        sonora.settings.read(cx).lyrics_enabled(),
-        held.current(),
-        at,
-    )
+    let state = held.state().clone();
+    let enabled = sonora.settings.read(cx).lyrics_enabled();
+    let hit = held.current().cloned();
+    cx.background_executor()
+        .spawn(async move {
+            let snapshot = lyrics_snapshot(&state, enabled, hit.as_ref(), at);
+            reply.send(Reply::Value(Value::Lyrics(snapshot))).ok();
+        })
+        .detach();
 }
 
 /// What `state` and the lyrics on show say at `at` into the track. Lyrics that are not ready
@@ -1148,7 +1162,9 @@ fn lyrics_snapshot(
         instrumental: hit.instrumental,
         ..snapshot
     };
-    match &hit.lyrics {
+    let mut sheet = hit.lyrics.clone();
+    Romanizer::new(Scripts::ALL).sheet(&mut sheet);
+    match &sheet {
         Sheet::Plain { text, romanized } => {
             let romanized: Vec<&str> = romanized
                 .iter()
@@ -1226,7 +1242,7 @@ fn wire_track(track: &Track) -> wire::Track {
             .collect(),
     };
     wire::Track {
-        id: track.id.clone(),
+        id: track.id.as_ref().map(TrackId::to_string),
         title: track.name.clone(),
         artists,
         album: track.album.clone(),
@@ -1258,14 +1274,15 @@ fn search_kind(kind: Kind) -> search::Kind {
     }
 }
 
-/// What a local match plays or queues: a song as it is, an album, artist or playlist fetched
-/// from the local provider. An artist without an id has nothing to fetch.
+/// What a local match plays or queues: a song or a station as it is, an album, artist or
+/// playlist fetched from the local provider. An artist without an id has nothing to fetch.
 fn local_source(hit: Hit) -> Option<Source> {
     match hit {
         Hit::Song(track) => Some(Source::Track(track)),
         Hit::Album(album) => Some(Source::Link(album.name, Linked::Album(album.id))),
         Hit::Artist(artist) => Some(Source::Link(artist.name, Linked::Artist(artist.id?))),
         Hit::Playlist(playlist) => Some(Source::Link(playlist.name, Linked::Playlist(playlist.id))),
+        Hit::Station(station) => Some(Source::Track(Box::new(station.track()))),
     }
 }
 

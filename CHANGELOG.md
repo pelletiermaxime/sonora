@@ -7,6 +7,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.0.10] - 2026-12-04
+
+### Changed
+
+- Sync with upstream Sonora 0.52.0. See the
+  [upstream changelog](https://github.com/sonorahq/sonora/blob/v0.52.0/CHANGELOG.md#0520---2026-12-05)
+  for the included features and fixes.
+
 ## [1.0.9] - 2026-11-28
 
 ### Changed
@@ -2109,7 +2117,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Initial release: a native Spotify client with playback, an interactive queue, the saved library,
 search, album, playlist, artist and song pages, context menus and adaptive theming.
 
-[Unreleased]: https://github.com/pelletiermaxime/sonora/compare/v1.0.9...main
+[Unreleased]: https://github.com/pelletiermaxime/sonora/compare/v1.0.10...main
+[1.0.10]: https://github.com/pelletiermaxime/sonora/compare/v1.0.9...v1.0.10
 [1.0.9]: https://github.com/pelletiermaxime/sonora/compare/v1.0.8...v1.0.9
 [1.0.8]: https://github.com/pelletiermaxime/sonora/compare/v1.0.7...v1.0.8
 [1.0.7]: https://github.com/pelletiermaxime/sonora/compare/v1.0.6...v1.0.7

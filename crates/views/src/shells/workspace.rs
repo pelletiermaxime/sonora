@@ -10,15 +10,15 @@ use gpui::{Window, deferred, div, linear_color_stop, linear_gradient};
 use input::WORKSPACE_CONTEXT;
 use state::{AppSettings, Playback, Queue, SideTab, Sonora};
 use ui::{
-    Activate, ActiveTheme as _, Deselect, Entrance, Remove, SelectNext, SelectPrevious, Sprung,
-    VeilEdge, entering, shown_listing, veil, veiled,
+    Activate, ActiveTheme as _, Deselect, Entrance, PageDown, PageUp, Remove, SelectAllRows,
+    SelectFirst, SelectLast, SelectNext, SelectPrevious, Sprung, VeilEdge, VeilRamp, entering,
+    shown_listing, veil, veiled,
 };
 
 use crate::chrome::{
     AppNotice, Chrome, Held, PlayerBar, SidebarLeft, SidebarRight, SwipeCue, TitleBarOptions,
     sheet_frame,
 };
-use crate::shared::menus::CardMenu;
 use crate::shells::Shell;
 
 /// How close in pixels a sliding sidebar has to come to its width to count as landed.
@@ -30,15 +30,19 @@ const SLIDE: SpringConfig = ui::spring(0.2, 0.);
 const SHIFT_REST: f32 = 0.002;
 /// How tall the band the page fades out through under the island stands, as a multiple of the
 /// island's bar, and how far the page blurs at its foot.
-const ISLAND_FADE: f32 = 1.2;
+const ISLAND_FADE: f32 = 2.;
 const ISLAND_BLUR: Pixels = px(6.);
+/// How far towards the sheet's colour the page fades at the window's foot.
+const ISLAND_HAZE: f32 = 0.5;
+/// How many straight pieces the eased fade under the island is drawn in, since a gradient only
+/// runs straight between two stops.
+const HAZE_PIECES: usize = 8;
 
 pub(crate) struct Workspace {
     sidebar: Entity<SidebarLeft>,
     player_bar: Entity<PlayerBar>,
     settings: Entity<AppSettings>,
     sidebar_right: Entity<SidebarRight>,
-    card_menu: Entity<CardMenu>,
     notice: Entity<AppNotice>,
     swipe_cue: Entity<SwipeCue>,
     content: AnyView,
@@ -109,7 +113,6 @@ impl Workspace {
             player_bar,
             settings,
             sidebar_right,
-            card_menu: CardMenu::entity(cx),
             notice: cx.new(AppNotice::new),
             swipe_cue: cx.new(SwipeCue::new),
             content,
@@ -445,13 +448,50 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(|_: &SelectNext, window, cx| {
                 if let Some(table) = shown_listing(cx) {
+                    table.focus(window, cx);
                     table.select_next(window, cx);
                     cx.stop_propagation();
                 }
             })
             .on_action(|_: &SelectPrevious, window, cx| {
                 if let Some(table) = shown_listing(cx) {
+                    table.focus(window, cx);
                     table.select_previous(window, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .on_action(|_: &PageDown, window, cx| {
+                if let Some(table) = shown_listing(cx) {
+                    table.focus(window, cx);
+                    table.page_down(window, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .on_action(|_: &PageUp, window, cx| {
+                if let Some(table) = shown_listing(cx) {
+                    table.focus(window, cx);
+                    table.page_up(window, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .on_action(|_: &SelectFirst, window, cx| {
+                if let Some(table) = shown_listing(cx) {
+                    table.focus(window, cx);
+                    table.select_first(window, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .on_action(|_: &SelectLast, window, cx| {
+                if let Some(table) = shown_listing(cx) {
+                    table.focus(window, cx);
+                    table.select_last(window, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .on_action(|_: &SelectAllRows, window, cx| {
+                if let Some(table) = shown_listing(cx) {
+                    table.focus(window, cx);
+                    table.select_all(window, cx);
                     cx.stop_propagation();
                 }
             })
@@ -483,6 +523,20 @@ impl Render for Workspace {
                     // stacks the alpha of every fill laid over another, so there each sidebar and
                     // the sheet paint only their own part of it.
                     .when(!theme.transparent, |this| this.bg(theme.sidebar))
+                    // The right sidebar comes after the sheet, so a blur on the page would find
+                    // nothing painted beside its right edge yet and let the desktop through
+                    // there. Its fill is laid first instead.
+                    .when(theme.transparent && right > Pixels::ZERO, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_0()
+                                .w(right)
+                                .bg(theme.sidebar),
+                        )
+                    })
                     .when(!overlay, |this| this.child(sidebar))
                     .child(
                         div()
@@ -580,7 +634,6 @@ impl Render for Workspace {
             // Deferred so the cards sit above the sidebars' resize grips. The root draws the
             // dialogs after the shell, so those still cover them.
             .child(deferred(self.notice.clone()))
-            .child(self.card_menu.clone())
     }
 }
 
@@ -617,13 +670,22 @@ fn slid(
         .into_any_element()
 }
 
-/// The band at the foot of the sheet that the island floats over. The page blurs and fades into
-/// the sheet's colour towards the window's edge, so what scrolls under the island passes behind
-/// it rather than through it. The part as tall as the island's bar takes no hover or click, so
-/// nothing lights up around the pill, though the page still scrolls there.
+/// The band at the foot of the sheet that the island floats over. The page blurs and fades part
+/// of the way into the sheet's colour towards the window's edge, both easing in and out, so what
+/// scrolls under the island passes behind it rather than through it. A see-through window only
+/// blurs, since its colour laid over the sheet's own fill would darken the foot into a shadow.
+/// The part as tall as the island's bar takes no hover or click, so nothing lights up around the
+/// pill, though the page still scrolls there.
 fn island_fade(bar: Pixels, window: &Window, cx: &App) -> Div {
-    let background = cx.theme().background;
+    let theme = cx.theme();
+    let background = theme.background;
     let band = bar * ISLAND_FADE;
+    let edges: Vec<Pixels> = (0..=HAZE_PIECES)
+        .map(|piece| ui::snapped(band * (piece as f32 / HAZE_PIECES as f32), window))
+        .collect();
+    let haze = |at: usize| {
+        background.opacity(ISLAND_HAZE * VeilRamp::Gentle.at(at as f32 / HAZE_PIECES as f32))
+    };
     div()
         .absolute()
         .left_0()
@@ -632,17 +694,33 @@ fn island_fade(bar: Pixels, window: &Window, cx: &App) -> Div {
         .h(band)
         .child(veil(
             VeilEdge::Bottom,
+            VeilRamp::Gentle,
             band,
             ISLAND_BLUR,
             background,
             Corners::default(),
             window,
         ))
-        .child(div().absolute().inset_0().bg(linear_gradient(
-            180.,
-            linear_color_stop(background.opacity(0.), 0.),
-            linear_color_stop(background, 1.),
-        )))
+        .when(!theme.transparent, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .flex_col()
+                    .children((0..HAZE_PIECES).map(|piece| {
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .h(edges[piece + 1] - edges[piece])
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(haze(piece), 0.),
+                                linear_color_stop(haze(piece + 1), 1.),
+                            ))
+                    })),
+            )
+        })
         .child(
             div()
                 .id("island-guard")

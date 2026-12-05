@@ -1,6 +1,7 @@
 # track menu
 menu-new-playlist = New playlist
 menu-import-playlist = Import playlist…
+menu-playlist-from-folder = Playlist from folder…
 menu-no-playlists = No playlists
 menu-search-playlists = Search a playlist
 menu-save-library = Library
@@ -120,6 +121,32 @@ playlist-again-title = Add it again?
 playlist-again-confirm = This track is already in “{ $name }”. Add another copy?
 playlist-again-add = Add again
 
+# station editor
+station-create = New station
+station-create-title = New radio station
+station-edit-title = Edit radio station
+station-delete-title = Remove radio station
+station-name = Name
+station-name-placeholder = Station name
+station-name-missing = Give the station a name
+station-address = Stream address
+station-address-placeholder = https://example.com/stream.mp3
+station-address-wrong = Enter an address starting with http:// or https://
+station-homepage = Website
+station-homepage-placeholder = Optional
+station-cover = Logo
+station-cover-placeholder = Picture address, optional
+station-cover-choose = Choose picture
+station-play = Play
+station-website = Open website
+station-copy-address = Copy stream address
+station-edit = Edit
+station-remove = Remove
+stations-import = Import stations
+stations-export = Export stations
+menu-import-stations = Import stations…
+menu-export-stations = Export stations…
+
 # confirm
 
 # cover viewer
@@ -141,3 +168,6 @@ confirm-remove-soloist = Sonora deletes the Soloist program, your API key and it
 confirm-remove-downloads-title = Remove all downloads?
 confirm-remove-downloads = Every song you downloaded is deleted from this computer, from every service. They stream again until you download them once more.
 confirm-delete-named = Delete “{ $name }”? This cannot be undone.
+confirm-open-website-title = Open a website?
+confirm-open-website = This opens { $url } in your browser.
+confirm-continue = Continue

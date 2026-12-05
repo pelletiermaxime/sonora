@@ -7,22 +7,26 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, SharedString, Window, div, px};
 use gpui::{
     AnyView, Context, Entity, EventEmitter, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Render,
+    MouseUpEvent, Pixels, Rems, Render,
 };
 use ui::TrafficLightControls;
 use ui::WindowControls;
-use ui::{ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Spin, SubmenuState};
+use ui::{
+    ActiveTheme as _, Badge, Button, Menu, MenuItem, Picker, Popovers, Slots, Spin, SubmenuState,
+};
 
 use crate::chrome::SidebarRight;
 use crate::chrome::downloads::DownloadsButton;
 use i18n::t;
 use input::Refresh;
 use router::{Destination, Navigation, Screen, SettingsPage, navigate, open_settings};
-use state::{AppSettings, ProviderInfo, Session, Sonora};
+use state::{AppSettings, ProviderInfo, Session, Sonora, Source};
 
 const SYSTEM_ZOOMS: bool = cfg!(target_os = "windows");
 /// The rule between the current screen's controls and the account and sidebar segment.
 const SEGMENT_RULE: Pixels = px(1.);
+/// The room between the back, forward and refresh buttons.
+const HISTORY_GAP: Rems = Rems(0.25);
 /// The branch a debug build was compiled from, as `build.rs` found it, or `None` when it found none.
 /// An empty `SONORA_BRANCH` set for the build reaches rustc as it is, so it counts as none.
 const BRANCH: Option<&str> = match option_env!("SONORA_BRANCH") {
@@ -92,6 +96,8 @@ pub(crate) struct TitleBar {
     busy: Option<Busy>,
     /// The refresh icon's turn, which springs back to rest once `busy` is gone.
     spin: Spin,
+    /// The place of the refresh button, which grows and folds as pages that reload come and go.
+    slots: Slots,
     downloads: Entity<DownloadsButton>,
     /// The account menu's group, so it closes when another of the bar's menus opens.
     popovers: Popovers,
@@ -122,6 +128,7 @@ impl TitleBar {
             grabbed: false,
             busy: None,
             spin: Spin::default(),
+            slots: Slots::new(HISTORY_GAP),
             downloads: cx.new(DownloadsButton::new),
             popovers: Popovers::default(),
             providers: HashMap::new(),
@@ -157,6 +164,23 @@ impl TitleBar {
         let refreshes = navigation.current().refreshes();
         let back = self.navigation.clone();
         let forward = self.navigation.clone();
+        let refresh = self.slots.slot(
+            "history-refresh",
+            refreshes,
+            Button::new("history-refresh")
+                .ghost()
+                .icon("icons/refresh-cw.svg")
+                .turned(turn)
+                .tooltip("app-refresh")
+                .size_8()
+                .px_0()
+                .hover(move |style| style.bg(hover))
+                .active(move |style| style.bg(hover))
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(Refresh), cx)),
+            window,
+            cx,
+        );
+        self.slots.settle();
 
         div()
             .id("titlebar-history")
@@ -165,7 +189,7 @@ impl TitleBar {
             .flex()
             .flex_none()
             .items_center()
-            .gap_1()
+            .gap(HISTORY_GAP)
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
@@ -202,20 +226,7 @@ impl TitleBar {
                         forward.update(cx, |navigation, cx| navigation.forward(cx))
                     }),
             )
-            .when(refreshes, |history| {
-                history.child(
-                    Button::new("history-refresh")
-                        .ghost()
-                        .icon("icons/refresh-cw.svg")
-                        .turned(turn)
-                        .tooltip("app-refresh")
-                        .size_8()
-                        .px_0()
-                        .hover(move |style| style.bg(hover))
-                        .active(move |style| style.bg(hover))
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(Refresh), cx)),
-                )
-            })
+            .children(refresh)
     }
 
     fn lyrics_toggle(&self, open: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -258,15 +269,30 @@ impl TitleBar {
     }
 
     /// The account button and the menu it opens: the connected services to switch between, a
-    /// stored guest session, offline, a way to manage them, then History and Settings. Guest mode
+    /// stored guest session, offline, a way to manage them, then Settings. Guest mode
     /// itself starts from its provider's sign-in.
     fn account(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let session = Sonora::global(cx).session.clone();
-        let local_only = session.read(cx).local_only();
-        let infos: Vec<ProviderInfo> = session.read(cx).providers().collect();
-        let guest = infos.iter().find(|info| info.guest);
+        let mut infos: Vec<ProviderInfo> = Vec::new();
+        let mut offline = None;
+        for source in session.read(cx).sources() {
+            match source {
+                Source::Account(info) => infos.push(info),
+                Source::Offline { active, .. } => offline = Some(active),
+            }
+        }
+        let guest = || {
+            infos.iter().find(|info| info.guest).map(|info| {
+                switch_item(&session, info.slug, t!("login-guest-title"), info.active)
+                    .icon("icons/hat-glasses.svg")
+            })
+        };
+        let stored: Vec<&ProviderInfo> = infos
+            .iter()
+            .filter(|info| info.stored && !info.guest)
+            .collect();
         let mut groups: Vec<Vec<&ProviderInfo>> = Vec::new();
-        for info in infos.iter().filter(|info| info.stored && !info.guest) {
+        for &info in &stored {
             match groups.iter_mut().find(|group| group[0].kind == info.kind) {
                 Some(group) => group.push(info),
                 None => groups.push(vec![info]),
@@ -277,8 +303,9 @@ impl TitleBar {
             .filter(|info| info.spare)
             .map(|info| (info.kind, info.slug))
             .collect();
-        // a provider that keeps an account per server opens a submenu of its accounts, each under
-        // the name that tells it apart, and a way to add another. Any other switches at once.
+        // A provider with accounts on several servers opens a submenu of them, each under the
+        // name that tells it apart, and a way to add another. One with a single account switches
+        // at once, like any other provider.
         let mut services: Vec<MenuItem> = Vec::new();
         for group in groups {
             let (kind, name) = (group[0].kind, group[0].name);
@@ -286,7 +313,12 @@ impl TitleBar {
                 .iter()
                 .find(|(spared, _)| *spared == kind)
                 .map(|(_, slug)| *slug);
-            let Some(state) = self.providers.get(kind).cloned() else {
+            let Some(state) = self
+                .providers
+                .get(kind)
+                .filter(|_| group.len() > 1)
+                .cloned()
+            else {
                 services.extend(group.into_iter().map(|info| {
                     switch_item(&session, info.slug, info.name.into(), info.active)
                         .icon(crate::shared::provider_logo(info.slug))
@@ -325,39 +357,8 @@ impl TitleBar {
                     ),
             );
         }
-        if let Some(info) = guest {
-            let slug = info.slug;
-            let session = session.clone();
-            services.push(
-                MenuItem::new("account-guest", t!("login-guest-title"))
-                    .icon("icons/hat-glasses.svg")
-                    .selected(info.active)
-                    .on_click(move |_, _, cx| {
-                        let before = session.read(cx).provider_slug();
-                        session.update(cx, |session, cx| session.switch(slug, cx));
-                        if session.read(cx).provider_slug() != before {
-                            open_startup(cx);
-                        }
-                    }),
-            );
-        }
-        services.push(
-            MenuItem::new("account-offline", t!("login-offline-title"))
-                .icon(crate::shared::blend::LOCAL_MARK)
-                .selected(local_only)
-                .on_click(move |_, _, cx| {
-                    if session.read(cx).local_only() {
-                        return;
-                    }
-                    match session.read(cx).local_paths().is_empty() {
-                        true => crate::shared::local::choose_offline_folder(open_startup, cx),
-                        false => {
-                            session.update(cx, |session, cx| session.use_local(cx));
-                            open_startup(cx);
-                        }
-                    }
-                }),
-        );
+        services.extend(guest());
+        services.extend(offline.map(|active| offline_item(&session, active)));
 
         div()
             .flex()
@@ -368,6 +369,7 @@ impl TitleBar {
             .child(
                 Picker::icon("account", &self.popovers, "icons/circle-user-round.svg")
                     .tooltip("tool-account")
+                    .name(t!("tool-account"))
                     .width(Picker::REGULAR)
                     .items(services)
                     .item(MenuItem::separator("account-services"))
@@ -379,11 +381,6 @@ impl TitleBar {
                             }),
                     )
                     .item(MenuItem::separator("account-pages"))
-                    .item(
-                        MenuItem::new("account-history", t!("nav-history"))
-                            .icon("icons/rotate-ccw-clock.svg")
-                            .on_click(|_, _, cx| navigate(Destination::History, cx)),
-                    )
                     .item(
                         MenuItem::new("account-settings", t!("nav-settings"))
                             .icon("icons/settings.svg")
@@ -707,6 +704,26 @@ fn switch_item(
             session.update(cx, |session, cx| session.switch(slug, cx));
             if session.read(cx).provider_slug() != before {
                 open_startup(cx);
+            }
+        })
+}
+
+/// The account menu's offline entry. Picking it with no music folder chosen asks for one first.
+fn offline_item(session: &Entity<Session>, active: bool) -> MenuItem {
+    let session = session.clone();
+    MenuItem::new("account-offline", t!("login-offline-title"))
+        .icon(crate::shared::blend::LOCAL_MARK)
+        .selected(active)
+        .on_click(move |_, _, cx| {
+            if session.read(cx).local_only() {
+                return;
+            }
+            match session.read(cx).local_paths().is_empty() {
+                true => crate::shared::local::choose_offline_folder(open_startup, cx),
+                false => {
+                    session.update(cx, |session, cx| session.use_local(cx));
+                    open_startup(cx);
+                }
             }
         })
 }

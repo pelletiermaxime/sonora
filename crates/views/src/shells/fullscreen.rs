@@ -16,17 +16,19 @@ use input::{
     ToggleFullscreen, ToggleLyrics, ToggleQueue, ToggleWindowFullscreen, WORKSPACE_CONTEXT,
 };
 use router::{Destination, navigate};
-use state::{AppSettings, Cover, FullscreenControlsAutohide, Playback, Queue, SideTab, Sonora};
+use state::{
+    AppSettings, Cover, FullscreenControlsAutohide, Playback, PlaybackState, Queue, SideTab, Sonora,
+};
 use ui::{
-    ActiveTheme as _, Artwork, Badge, Button, Flight, InlineLink, InlineLinks, Motion,
-    Motioned as _, Popup, Room, Scrollbar, Scrubber, ScrubberState, Springs, Sprung, TabBar, Text,
-    Visualizer, Zoom, clock, entering, snapped,
+    ActiveTheme as _, Artwork, Badge, Button, Flight, Motion, Motioned as _, Popup, Room,
+    Scrollbar, Scrubber, ScrubberState, Springs, Sprung, TabBar, Text, Visualizer, Zoom, clock,
+    entering, snapped,
 };
 
 use crate::chrome::{
     Aside, BarParts, COVER_GAP, PlayerBar, SessionsButton, TitleBarOptions, Volume, jam, members,
 };
-use crate::shared::menus::ItemMenu;
+use crate::shared::menus::{CardMenu, ItemMenu};
 use crate::shared::now_playing::track_details;
 use crate::shared::transport::{
     Backdrops, COVER_FLIGHT, CoverFade, CoverRoom, ShellSwap, clock_ems, end_clock, fraction, like,
@@ -38,7 +40,7 @@ use crate::shared::volume::{
 };
 use crate::shared::{self, ambient};
 use crate::shells::Shell;
-use ui::{VeilEdge, veil};
+use ui::{VeilEdge, VeilRamp, veil};
 
 /// How many body text heights across the face of whoever queued the playing song stands.
 const ADDER_FACE: f32 = 1.5;
@@ -263,7 +265,11 @@ impl FullscreenView {
             false => SideTab::Queue,
         });
         let aside = cx.new(|cx| Aside::new(queue.clone(), playback.clone(), shown, cx));
-        aside.update(cx, |aside, _| aside.strip());
+        // The player opens hidden, and its panel with it.
+        aside.update(cx, |aside, cx| {
+            aside.strip();
+            aside.set_shown(false, cx);
+        });
         let me = cx.entity_id();
         let playlist_scrollbar = cx.new(|_| Scrollbar::inset().watching(me));
 
@@ -341,7 +347,16 @@ impl FullscreenView {
             }
             false => self.rest = None,
         }
+        self.sync_aside(cx);
         cx.notify();
+    }
+
+    /// Tells the panel whether it is drawn, which it is while the player is on show with a panel
+    /// open or one fading out, so a hidden one stops redrawing as the song moves on.
+    fn sync_aside(&self, cx: &mut Context<Self>) {
+        let shown = self.on_show && (self.panel.is_some() || self.leaving.is_some());
+        self.aside
+            .update(cx, |aside, cx| aside.set_shown(shown, cx));
     }
 
     /// Renders the player again for something it shows, but only while it is the shell on show.
@@ -372,6 +387,7 @@ impl FullscreenView {
         if let Some(tab) = panel {
             self.aside.update(cx, |aside, cx| aside.show(tab, cx));
         }
+        self.sync_aside(cx);
         cx.notify();
     }
 
@@ -455,9 +471,9 @@ impl FullscreenView {
 
     /// Whether anything under the pointer should hold the chrome awake. A hover flag only counts
     /// while the pointer is over the window: one set when it left stays set, and a stale flag
-    /// would keep the controls up for good. A Jam invite, a panel's track menu or the Sessions
-    /// menu drawn over the view holds it too, since the pointer over any of them never reaches
-    /// the view and the cursor would hide under it.
+    /// would keep the controls up for good. A Jam invite, a panel's track menu, an artist's menu
+    /// or the Sessions menu drawn over the view holds it too, since the pointer over any of them
+    /// never reaches the view and the cursor would hide under it.
     fn busy(&self, cx: &App) -> bool {
         let parked = self.volume.parked()
             || self.over_pill
@@ -471,6 +487,7 @@ impl FullscreenView {
             || self.volume.held
             || self.pending.is_some()
             || self.context_menu.is_some()
+            || CardMenu::open(cx)
             || self.sessions.read(cx).open()
             || (self.panel.is_some() && self.aside.read(cx).menu_open())
             || Sonora::global(cx).devices.read(cx).invite().is_some()
@@ -630,7 +647,7 @@ impl FullscreenView {
         let inset = (layout_side - raster_side) / 2. - pad;
         let (album, small, local_id, named) = match self.playback.read(cx).shown_track(cx) {
             Some(track) => {
-                let local = track.id.as_deref().is_some_and(music::is_local_id);
+                let local = track.id.as_ref().is_some_and(music::TrackId::is_local);
                 let named = album_name(&track);
                 (track.album_id, track.cover, local, named)
             }
@@ -887,21 +904,15 @@ impl FullscreenView {
             .when_some(track, |this, track| {
                 this.child(
                     div().flex().w_full().min_w_0().justify_center().child(
-                        InlineLinks::new(
+                        shared::cells::artist_links(
                             "fullscreen-artists",
-                            track.artist_refs.iter().map(|artist| {
-                                InlineLink::new(
-                                    artist.name.clone(),
-                                    artist.id.clone().map(Into::into),
-                                )
-                            }),
+                            track.artist_refs.clone(),
                             track.artists.clone(),
                             shared::quiet(&theme),
                         )
                         .text_size(theme.text(Text::Body))
                         .truncate()
-                        .when(shadowed, |this| this.text_shadow(shadow))
-                        .on_click(|id, cx| navigate(Destination::Artist(id), cx)),
+                        .when(shadowed, |this| this.text_shadow(shadow)),
                     ),
                 )
             })
@@ -1105,16 +1116,30 @@ impl FullscreenView {
         let empty = muted.opacity(0.3);
         let text = theme.text(Text::Tiny);
         let playback = self.playback.read(cx);
-        let seekable = playback.shown_track(cx).is_some();
+        let streaming = playback.shown_listen_mode(cx).live();
+        let seekable = playback.has_shown_track(cx) && !streaming;
         let (elapsed, total) = playback.shown_time(cx);
-        let progress = self.pending.unwrap_or_else(|| fraction(elapsed, total));
+        // A station has no length to fill and no elapsed time worth reading, as in the player bar
+        let progress = match streaming {
+            true => 0.,
+            false => self.pending.unwrap_or_else(|| fraction(elapsed, total)),
+        };
+        let elapsed_text = match streaming {
+            true => SharedString::default(),
+            false => clock(elapsed),
+        };
         let time_left = self.settings.read(cx).player_bar_time_left();
-        let end = end_clock(elapsed, total, time_left);
+        let mut end = end_clock(elapsed, total, time_left);
+        if streaming {
+            end.text = SharedString::default();
+            end.spoken = None;
+        }
         let width = text * clock_ems(total, time_left);
 
         let bubble = self
             .over_seek
             .or(self.pending)
+            .filter(|_| !streaming)
             .map(|at| (at, clock(total.mul_f32(at))));
 
         let label = move |id: &'static str, value: SharedString, align_end: bool| {
@@ -1136,7 +1161,7 @@ impl FullscreenView {
             .items_center()
             .gap_2()
             .w_full()
-            .child(label("fullscreen-elapsed", clock(elapsed), true))
+            .child(label("fullscreen-elapsed", elapsed_text, true))
             .child(
                 div().flex_1().min_w_0().child(
                     Scrubber::new(&self.seek, progress)
@@ -1617,6 +1642,7 @@ impl Render for FullscreenView {
         if leaving.is_none_or(|left| left <= 0.) {
             self.leaving = None;
         }
+        self.sync_aside(cx);
         let leaving = leaving.filter(|left| *left > 0.);
         let hide = match self.settings.read(cx).fullscreen_controls_autohide() {
             FullscreenControlsAutohide::Automatic => idle,
@@ -1736,8 +1762,15 @@ impl Render for FullscreenView {
             .then(|| self.playback.read(cx).spectrum(cx))
             .flatten()
         {
-            Some(spectrum) => self.visualizer.show(cx.entity_id(), spectrum, window),
-            None => self.visualizer.hide(),
+            Some(spectrum) => {
+                let playing = matches!(
+                    self.playback.read(cx).state(),
+                    PlaybackState::Playing | PlaybackState::Loading
+                );
+                self.visualizer
+                    .show(cx.entity_id(), spectrum, playing, window)
+            }
+            None => self.visualizer.hide(cx.entity_id(), window),
         }
         // The spectrum fades in and out, and the band over it with it, so both are drawn for
         // as long as any of the spectrum shows rather than for as long as it is wanted.
@@ -1806,6 +1839,7 @@ impl Render for FullscreenView {
                     .opacity(backdrops * veiled * (visualizer_presence * VEIL_LEAD).min(1.))
                     .child(veil(
                         VeilEdge::Bottom,
+                        VeilRamp::Steep,
                         band,
                         VEIL_BLUR,
                         theme.background,
