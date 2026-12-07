@@ -632,6 +632,8 @@ impl Render for DiscoverView {
             });
         let rows = self.rows.clone();
         let page = Scroller::new("discover-page", &self.scrollbar)
+            .bottom_inset(Chrome::bottom(cx))
+            .bar_bottom(Chrome::track_bottom(cx))
             .px(theme.metrics.inset)
             .py(theme.metrics.inset)
             .child(header)

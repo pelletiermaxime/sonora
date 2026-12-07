@@ -7,6 +7,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Scroll to the last release in Discover, including with the Familiar bands filter, when the player bar overlaps the list.
+
 ## [1.0.10] - 2026-12-04
 
 ### Changed
