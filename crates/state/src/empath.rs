@@ -1,6 +1,6 @@
 use gpui::{Context, Entity, Task};
 use metal::{EmpathBand, EmpathCached, EmpathClient, EmpathGenres, EmpathSimilar, normalize};
-use music::ArtistRef;
+use music::{ArtistRef, ItemId};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -247,7 +247,7 @@ impl Empath {
         if !self
             .matches
             .iter()
-            .any(|artist| artist.id.as_deref() == Some(id))
+            .any(|artist| artist.id.as_ref().map(ItemId::as_str) == Some(id))
         {
             return false;
         }
@@ -343,7 +343,11 @@ pub(crate) async fn provider_artists(
     match tracks {
         Ok(tracks) => {
             success = true;
-            refs.extend(tracks.into_iter().flat_map(|track| track.artist_refs));
+            refs.extend(
+                tracks
+                    .iter()
+                    .flat_map(|track| track.artist_refs.iter().cloned()),
+            );
         }
         Err(error) => log::warn!("catalog: cannot search provider tracks: {error:#}"),
     }

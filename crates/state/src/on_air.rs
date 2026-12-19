@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use artwork::{ArtworkQuery, ArtworkSearch};
 use gpui::{App, Task};
-use music::Track;
+use music::{Track, TrackId};
 
 use crate::{Io, join};
 
@@ -60,7 +60,7 @@ impl OnAir {
             return (shown, None);
         }
         if let Some(cover) = self.covers.get(&title) {
-            shown.cover = cover.clone().or(shown.cover);
+            shown.cover = cover.as_deref().map(Into::into).or(shown.cover);
             return (shown, None);
         }
         // The station's name sits where the album goes, and a search would take it for one
@@ -95,8 +95,10 @@ impl OnAir {
     }
 
     /// The station `id` as listed, from before a song was laid over it.
-    pub(crate) fn bare(&self, id: &str) -> Option<&Track> {
-        self.station.as_ref().filter(|station| station.has_id(id))
+    pub(crate) fn bare(&self, id: &TrackId) -> Option<&Track> {
+        self.station
+            .as_ref()
+            .filter(|station| station.id.as_ref() == Some(id))
     }
 
     /// Keeps the lookup running until it answers or the station moves on.

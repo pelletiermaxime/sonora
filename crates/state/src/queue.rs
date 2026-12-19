@@ -129,6 +129,12 @@ impl Queue {
         self.edit(cx, |order| order.set_shuffle(on));
     }
 
+    /// Notes the provider's station playback keeps this queue going from, or that it has none, so
+    /// the saved queue brings it back on the next launch.
+    pub(crate) fn follow(&mut self, origin: Option<Origin>, cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.follow(origin));
+    }
+
     /// Restores a saved queue. A queue saved by an older version has one origin for all of it,
     /// which goes to every track except the ones queued by hand.
     pub(crate) fn revive(&mut self, resume: Resume, cx: &mut Context<Self>) -> Option<Track> {
@@ -157,6 +163,11 @@ impl Queue {
         cx: &mut Context<Self>,
     ) {
         self.edit(cx, |order| order.refresh(fresh));
+    }
+
+    /// Drops what is still to come of `ids`, keeping the current track and what already played.
+    pub(crate) fn remove_upcoming(&mut self, ids: &[TrackId], cx: &mut Context<Self>) {
+        self.edit(cx, |order| order.remove_upcoming(ids));
     }
 
     /// Drops every occurrence of `ids` and says whether the current track was one of them.
@@ -247,7 +258,18 @@ impl Queue {
         self.edit(cx, |order| order.move_upcoming_to_gap(from, gap));
     }
 
-    /// Removes an upcoming song or suggestion, retaining its position for Undo.
+    /// Moves the songs at `rows` together to `gap`, keeping their order, for a drag that
+    /// picked several rows.
+    pub fn move_upcoming_to_gap_many(
+        &mut self,
+        rows: &[usize],
+        gap: usize,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit(cx, |order| order.move_upcoming_to_gap_many(rows, gap));
+    }
+
+    /// Removes a played or upcoming song or suggestion, retaining its position for Undo.
     pub fn remove(&mut self, position: QueuePosition, cx: &mut Context<Self>) {
         let Some(taken) = self.edit(cx, |order| order.remove(position)) else {
             return;

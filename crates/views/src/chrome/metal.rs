@@ -328,7 +328,7 @@ pub(crate) fn album_modal(discovery: &Entity<MetalDiscovery>, cx: &App) -> Optio
             let play = discovery.clone();
             let playing = album.clone();
             let open = discovery.clone();
-            let opened = album.id.clone();
+            let opened = album.id.text();
             body = body.child(
                 div()
                     .flex()
@@ -501,14 +501,11 @@ pub(crate) fn empath_modal(empath: &Entity<Empath>, cx: &App) -> Option<AnyEleme
                         .label(t!(
                             "empath-provider-match",
                             artist = artist.name.clone(),
-                            id = id.clone()
+                            id = id.as_str()
                         ))
                         .on_click(move |_, _, cx| {
-                            if picked.update(cx, |state, cx| state.choose_match(&id, cx)) {
-                                router::navigate(
-                                    router::Destination::Artist(id.clone().into()),
-                                    cx,
-                                );
+                            if picked.update(cx, |state, cx| state.choose_match(id.as_str(), cx)) {
+                                router::navigate(router::Destination::Artist(id.text().into()), cx);
                             }
                         }),
                 );

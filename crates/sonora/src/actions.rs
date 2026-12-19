@@ -6,6 +6,7 @@ use input::{
     SongNext, SongPrevious, TogglePlayback, ToggleRepeat, ToggleShuffle, Undo, VolumeDown,
     VolumeUp, ZoomWindow,
 };
+use music::ItemId;
 use router::Destination;
 use state::{AppSettings, Equalizer, Shelf, Sonora};
 use ui::{ActiveTheme as _, Copy, Cut, Look, Paste, SelectAll, Theme};
@@ -35,6 +36,9 @@ pub fn hide_to_tray(cx: &mut App) {
 
 pub fn register(lingers: bool, cx: &mut App) {
     bind_keys(cx);
+
+    cx.on_action(|_: &input::OpenMiniPlayer, cx: &mut App| cx.defer(crate::open_mini_player));
+    cx.on_action(|_: &input::ShowMainWindow, cx: &mut App| crate::show_window(cx));
 
     cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
     cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
@@ -85,8 +89,9 @@ pub fn register(lingers: bool, cx: &mut App) {
             at => {
                 let library = Sonora::global(cx).library.clone();
                 library.update(cx, |library, cx| match at {
+                    // a route keeps its id as text, read back here
                     Destination::Album(id) | Destination::Playlist(id) => {
-                        library.refresh(Shelf::of(&id), cx)
+                        library.refresh(Shelf::of(&ItemId::read(id.as_ref())), cx)
                     }
                     Destination::Library(_) => {
                         library.refresh(Shelf::Streaming, cx);
@@ -156,7 +161,7 @@ pub fn register(lingers: bool, cx: &mut App) {
 }
 
 /// Binds every key, with the shortcuts the user chose in settings, and binds them again whenever
-/// those choices change, from settings or from a hand edit of `settings.json`. The observer
+/// those choices change, from settings or from a hand edit of `settings.toml`. The observer
 /// clears every binding first, so it rebuilds the fixed ones too.
 fn bind_keys(cx: &mut App) {
     let settings = Sonora::global(cx).settings.clone();
@@ -182,6 +187,7 @@ fn menus() -> Vec<Menu> {
     let app = match cfg!(target_os = "macos") {
         true => vec![
             MenuItem::action(t!("app-settings"), OpenSettings),
+            MenuItem::action(t!("mini-player-new"), input::OpenMiniPlayer),
             MenuItem::separator(),
             MenuItem::action(t!("app-refresh"), Refresh),
             MenuItem::action(t!("app-sign-out"), SignOut),
@@ -193,6 +199,7 @@ fn menus() -> Vec<Menu> {
             MenuItem::action(t!("app-quit"), Quit),
         ],
         false => vec![
+            MenuItem::action(t!("mini-player-new"), input::OpenMiniPlayer),
             MenuItem::action(t!("app-refresh"), Refresh),
             MenuItem::action(t!("app-sign-out"), SignOut),
             MenuItem::separator(),

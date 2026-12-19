@@ -36,7 +36,8 @@ use tokio::time::Instant;
 
 use music::connect::{
     Collection, Command, Connect, Device, DeviceKind, Elsewhere, Event, Mode, Naming, QueuedTrack,
-    Repeat, Request as Input, Roster, Snapshot, Start,
+    RECENT_QUEUE_LIMIT as PREVIOUS, Repeat, Request as Input, Roster, Snapshot, Start,
+    UPCOMING_QUEUE_LIMIT as UPCOMING,
 };
 
 const DEVICE_NAME: &str = "Sonora";
@@ -57,9 +58,10 @@ const ENHANCEMENT: &str = "context_enhancement";
 const RECOMMENDATION: &str = "RECOMMENDATION";
 /// Smart shuffle is offered on playlists alone.
 const PLAYLIST_PREFIX: &str = "spotify:playlist:";
+/// The context a list of songs plays under on Soloist. Soloist 2.0 stops at once on a list with
+/// an empty context uri, which older builds and the official apps take.
+const SOLOIST_LIST: &str = "spotify:internal:queue";
 const DERIVED_UID: usize = 20;
-const CARRIED: usize = 80;
-const PREVIOUS: usize = 10;
 
 // Give playback time to apply a remote command before publishing its resulting state.
 const ACK_DELAY: Duration = Duration::from_millis(600);
@@ -311,13 +313,17 @@ impl Worker {
                     .confirmed_transfer_state
                     .is_none_or(|sent| sent.elapsed() > TRANSFER_STATE_AGE))
         {
-            if !blocked {
-                self.put(PutStateReason::PlayerStateChanged).await;
-            }
+            let cluster = match blocked {
+                true => None,
+                false => self.put(PutStateReason::PlayerStateChanged).await,
+            };
             if blocked || self.confirmed_transfer_state.is_none() {
-                log::warn!(
-                    "connect: cannot move playback without confirmation of the current state"
-                );
+                match (cluster, self.now.clone()) {
+                    (Some(_), Some(now)) => self.hand_over(&to, &now).await,
+                    _ => log::warn!(
+                        "connect: cannot move playback without confirmation of the current state"
+                    ),
+                }
                 return;
             }
         }
@@ -338,6 +344,29 @@ impl Worker {
             }
             Ok(()) => {}
             Err(error) => log::warn!("connect: cannot move playback: {error}"),
+        }
+    }
+
+    /// Starts this app's queue on another device with a play command. Spotify stops naming a
+    /// device that sat paused for long as the active one and refuses a paused one its claim, so
+    /// a transfer from it is never confirmed. The device starts paused when this app is paused.
+    async fn hand_over(&mut self, to: &str, now: &Snapshot) {
+        let start = Start {
+            state: Arc::new(now.handed_over()),
+            preserve_queue: true,
+            restart: true,
+        };
+        let connection = self.session.connection_id();
+        let device = self
+            .session
+            .api()
+            .connect_device(self.session.device_id(), to, &connection);
+        match play_from(&device, &start, self.session.username(), "")
+            .await
+            .map_err(sign_in_error)
+        {
+            Ok(()) => self.claimed_at = None,
+            Err(error) => log::warn!("connect: cannot start playback on {to}: {error}"),
         }
     }
 
@@ -911,7 +940,7 @@ impl Worker {
                 .api()
                 .connect_device(self.session.device_id(), device, &connection);
         let result = if forward {
-            device.skip_to(target).await
+            device.skip_to(target, true).await
         } else if target.is_queued() {
             return;
         } else {
@@ -1013,7 +1042,7 @@ impl Worker {
                             .filter(|index| index.page == 0)
                             .map(|index| index.track as usize),
                         previous: listed(&state.prev_tracks, state.prev_tracks.len()),
-                        upcoming: listed(&state.next_tracks, CARRIED),
+                        upcoming: listed(&state.next_tracks, UPCOMING),
                     }),
                 }
             });
@@ -1375,37 +1404,48 @@ async fn move_playback(session: &Session, from: &str, to: &str) -> anyhow::Resul
         .map_err(sign_in_error)
 }
 
-/// Sends a control to the remote device without changing the local queue.
-/// Starts `start` on `device` through Spotify Connect and says whether Spotify took it, as Soloist
-/// is started inside an album or playlist.
-pub(crate) async fn start_on(session: &Session, device: &str, start: &Start) -> anyhow::Result<()> {
-    let connection = session.connection_id();
-    let remote = session
-        .api()
-        .connect_device(session.device_id(), device, &connection);
-    play_from(&remote, start, session.username())
-        .await
-        .map_err(sign_in_error)
-}
-
-/// Replaces what the account's device `device` played before and plays next, as
-/// [`ConnectDevice::set_queue`] does.
-pub(crate) async fn requeue_on(
+/// Sends a queue or playback command to the paired Soloist device.
+pub(crate) async fn write_soloist(
     session: &Session,
     device: &str,
-    previous: &[(String, Option<String>, bool)],
-    next: &[(String, Option<String>, bool)],
+    write: soloist::Write,
 ) -> anyhow::Result<()> {
     let connection = session.connection_id();
     let remote = session
         .api()
         .connect_device(session.device_id(), device, &connection);
-    remote
-        .set_queue(previous, next)
-        .await
-        .map_err(sign_in_error)
+    match write {
+        soloist::Write::Start(start) => {
+            play_from(&remote, &start, session.username(), SOLOIST_LIST).await
+        }
+        soloist::Write::Jump { entry, forward } => {
+            remote.skip_to(&soloist_entry(entry), forward).await
+        }
+        soloist::Write::Queue { previous, next } => {
+            let previous: Vec<_> = previous.into_iter().map(soloist_entry).collect();
+            let next: Vec<_> = next.into_iter().map(soloist_entry).collect();
+            remote.set_queue(&previous, &next).await
+        }
+    }
+    .map_err(sign_in_error)
 }
 
+/// Keeps Soloist's occurrence UID and manual-queue provenance in a Connect command.
+fn soloist_entry(entry: soloist::Queued) -> ProvidedTrack {
+    let by_hand = entry.by_hand();
+    let mut track = ProvidedTrack {
+        uri: entry.uri,
+        uid: entry.uid.unwrap_or_default(),
+        provider: if by_hand { "queue" } else { "context" }.into(),
+        ..Default::default()
+    };
+    if by_hand {
+        track.metadata.insert("is_queued".into(), "true".into());
+    }
+    track
+}
+
+/// Sends a control to the remote device without changing the local queue.
 async fn control(session: &Session, device: &str, command: Command) {
     let connection = session.connection_id();
     let remote = session
@@ -1424,7 +1464,7 @@ async fn control(session: &Session, device: &str, command: Command) {
                 .await
         }
         Command::Enqueue { id, .. } => remote.enqueue(&track_uri(&id)).await,
-        Command::Start(start) => play_from(&remote, &start, session.username()).await,
+        Command::Start(start) => play_from(&remote, &start, session.username(), "").await,
         Command::Volume(level) => remote.volume(volume_word(level)).await,
         _ => return,
     };
@@ -1514,11 +1554,13 @@ fn device_info(session: &Session, name: &str, observer: bool) -> DeviceInfo {
     info
 }
 
-/// Starts playback on another device from Sonora’s selected context.
+/// Starts playback on another device from Sonora’s selected context. A queue in Sonora's own
+/// order goes as a list of songs under the context uri `list`.
 async fn play_from(
     device: &ConnectDevice<'_>,
     start: &Start,
     username: &str,
+    list: &str,
 ) -> anyhow::Result<()> {
     let preserve = start.preserve_queue;
     let start = &start.state;
@@ -1545,7 +1587,7 @@ async fn play_from(
     // a named collection is read by Spotify in its own order, so a list of songs goes alone
     let (context, url) = match tracks.is_empty() {
         true => (context.clone(), format!("context://{context}")),
-        false => (String::new(), String::new()),
+        false => (list.to_owned(), String::new()),
     };
     device
         .play(Play {
@@ -1999,7 +2041,7 @@ fn started_by_transfer(state: TransferState, now: i64, remote: Option<&Snapshot>
         // The transfer owns the explicit queue. Only the context order comes from the report.
         snapshot.upcoming = queued
             .chain(snapshot.upcoming.into_iter().filter(|track| !track.queued))
-            .take(CARRIED)
+            .take(UPCOMING)
             .collect();
         snapshot
     } else {
@@ -2032,7 +2074,7 @@ fn started_by_transfer(state: TransferState, now: i64, remote: Option<&Snapshot>
             previous,
             upcoming: queued
                 .chain(following(&rows, place))
-                .take(CARRIED)
+                .take(UPCOMING)
                 .collect(),
             playing: true,
             ..Default::default()
@@ -2107,7 +2149,7 @@ fn started_by_play(play: &PlayCommand, rows: &ResolvedSequence) -> Option<Start>
     if context.is_none() && track.is_none() {
         return None;
     }
-    let upcoming = following(rows, index).take(CARRIED).collect();
+    let upcoming = following(rows, index).take(UPCOMING).collect();
     let overrides = play.options.player_options_override.as_ref();
     Some(Start {
         state: Arc::new(Snapshot {

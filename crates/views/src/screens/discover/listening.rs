@@ -191,7 +191,11 @@ impl DiscoverView {
                 let (name, detail, label) = match candidate {
                     CatalogCandidate::Artist(artist) => (
                         artist.name.clone(),
-                        artist.id.clone().unwrap_or_default(),
+                        artist
+                            .id
+                            .as_ref()
+                            .map(ToString::to_string)
+                            .unwrap_or_default(),
                         "listening-open-artist",
                     ),
                     CatalogCandidate::Album(album) => (

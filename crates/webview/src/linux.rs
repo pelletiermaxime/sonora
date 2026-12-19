@@ -420,7 +420,7 @@ impl Live {
             .context("the landing host is not text")?;
         let agent = match (
             &session.target.agent,
-            session.target.scripted() || session.target.interactive,
+            !session.target.sign_in || session.target.script.is_some(),
         ) {
             (Some(agent), _) => Some(agent.as_str()),
             (None, true) => None,
@@ -475,11 +475,14 @@ impl Live {
         if let Some(source) = &session.target.script {
             inject(api, view, source);
         }
-        // Background scripts remain hidden; interactive scripts need a visible window.
-        if session.target.visible() {
-            if !session.target.scripted() {
-                popups(api, view);
-            }
+        if let Some(source) = crate::styling(&session.target) {
+            inject(api, view, &source);
+        }
+        // A background window is never looked at. GTK only needs it mapped for the user to see it,
+        // and WebKit loads a page into an unmapped view all the same, so it stays hidden. Nor does
+        // it ever need a popup.
+        if session.target.shown {
+            popups(api, view);
             unsafe { (api.gtk_widget_show_all)(window) };
         }
         unsafe { (api.webkit_web_view_load_uri)(view, url.as_ptr()) };

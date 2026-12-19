@@ -1,6 +1,11 @@
+mod ahead;
+mod ai_filter;
 mod artist;
+mod autostart;
 mod catalog;
 mod catalog_lookup;
+mod challenge;
+mod comments;
 mod contributors;
 mod control;
 mod cover;
@@ -11,6 +16,7 @@ mod downloads;
 mod drm;
 mod empath;
 mod equalizer;
+mod folder;
 mod genre;
 mod history;
 mod home;
@@ -23,16 +29,21 @@ mod metal;
 mod mosaic;
 mod network;
 mod on_air;
+mod outline;
 mod outputs;
 mod overload;
+mod panels;
 mod pins;
 mod playback;
+mod playlist_pages;
+mod portraits;
 mod potoken;
 mod profile;
 mod queue;
 mod radio_stations;
 mod releases;
 mod remote;
+mod reposts;
 mod requirements;
 mod scan;
 mod scrobble;
@@ -46,6 +57,7 @@ mod soloist;
 mod song;
 mod sponsorblock;
 mod tags;
+mod tally;
 mod toast;
 mod updates;
 mod usage;
@@ -53,8 +65,12 @@ mod vault;
 mod wake;
 mod window_shape;
 
+pub use ahead::{Ahead, Peek, Spot};
+pub use ai_filter::AiFilter;
 pub use artist::{ArtistDetail, ArtistDetailEvent};
+pub use autostart::Autostart;
 pub use catalog_lookup::{CatalogCandidate, CatalogLookup, CatalogOpened, CatalogQuery};
+pub use comments::{Comments, CommentsState};
 pub use contributors::{Contributor, Contributors};
 pub use control::Control;
 pub use cover::Cover;
@@ -66,7 +82,8 @@ pub use downloads::{
 pub use drm::{CdmState, Drm};
 pub use empath::Empath;
 pub use equalizer::{DeviceRule, Equalizer, RuleDevice, Sound};
-pub use genre::{GenreDetails, Genres};
+pub use folder::FolderShuffle;
+pub use genre::{BrowsePage, GenreDetails, Genres};
 pub use history::{History, HistoryState};
 pub use home::Home;
 pub use library::{
@@ -74,7 +91,9 @@ pub use library::{
     Shelf, cover_problem,
 };
 pub use links::{Links, Opened};
-pub use listening::{CODE_LENGTH as SESSION_CODE_LENGTH, Listening, Member as RoomMember, Room};
+pub use listening::{
+    CODE_LENGTH as SESSION_CODE_LENGTH, Held, Listening, Member as RoomMember, Room,
+};
 pub use logging::log_file;
 pub use logic::live::ListenMode;
 pub use lyrics::{Lyrics, LyricsState};
@@ -83,12 +102,15 @@ pub use metal::{
 };
 pub use music::connect::{Elsewhere, Repeat};
 pub use network::{Network, Reconnected};
+pub use outline::{Filed, Folder, Outline};
 pub use outputs::Outputs;
 pub use overload::OutputLevel;
-pub use pins::{PinSort, Pins, station_pin};
+pub use panels::{Item, Panels, Slot, Variant};
+pub use pins::{PinSort, Pins, pinned_item, pinned_track, station_pin};
 pub use playback::{
     Origin, Playback, PlaybackState, PositionTick, Sleep, Unreachable, VOLUME_STEP, Whence,
 };
+pub use portraits::Portraits;
 pub use profile::Profile;
 pub use queue::{
     Queue, QueueKind, QueuePlacement, QueuePosition, QueueSections, QueueSlot, QueueView,
@@ -96,25 +118,29 @@ pub use queue::{
 };
 pub use radio_stations::{Keeper, Listed, RadioStations};
 pub use releases::{
-    NewRelease, ReleaseDay, ReleaseKind, Releases, ReleasesState, days as release_days,
+    NewRelease, ReleaseGroup, ReleaseKind, ReleasePeriod, Releases, ReleasesState,
+    groups as release_groups,
 };
 pub use remote::{Remote, attach as attach_remote};
+pub use reposts::Reposts;
 pub use requirements::{Requirement, Requirements};
 pub use scan::Scan;
 pub use scrobble::{ScrobbleRow, ScrobbleState, Scrobbling};
 pub use search::{AlbumHit, ArtistHit, Hit, Kind, PlaylistHit, Search};
 pub use session::{Failure, ProviderInfo, Session, SessionEvent, SessionState, Source};
 pub use settings::{
-    AppSettings, ConnectName, DiscordName, FilterValue, FullscreenControlsAutohide, LYRICS_SOURCES,
-    PageWidth, PlayerBarIsland, PlayerBarLayout, Reloaded, RomanizationScripts, SYSTEM_FONT,
-    SideTab, ThemeFamily, ThemeOffer, ThemeVariant, VisualizerScreens, equalizer_profile_label,
-    remember_window, window_placement,
+    AppSettings, ConnectName, DiscordBadge, DiscordName, FilterValue, FullscreenControlsAutohide,
+    LYRICS_SOURCES, PageWidth, PlayerBarIsland, PlayerBarLayout, Reloaded, RomanizationScripts,
+    SYSTEM_FONT, SideTab, ThemeFamily, ThemeOffer, ThemeVariant, VisualizerScreens,
+    equalizer_profile_label, mini_player_placement, remember_mini_player, remember_window,
+    window_placement,
 };
 pub use signal::{Change, Equalizing, FLOAT_BITS, Following, Signal, SignalPath};
 pub use soloist::{Soloist, SoloistProblem, SoloistState, SoloistStep, SoloistSwitched};
 pub use song::{SongDetail, SongPageChanged};
 pub use sponsorblock::SponsorBlock;
 pub use tags::{TagState, Tags};
+pub use tally::Tally;
 pub use toast::{Outcome, Target, Toast, ToastAction, Toasts};
 pub use updates::{
     Channel, Release, UpdateState, Updates, commit, start_staged, updates_itself, version,
@@ -283,7 +309,11 @@ pub(crate) fn settled<T>(result: Result<T>, cx: &mut gpui::App) -> std::result::
 
 pub struct Sonora {
     pub session: Entity<Session>,
+    /// Reads the page of the link the pointer rests on before it is pressed.
+    pub ahead: Entity<Ahead>,
     pub control: Entity<Control>,
+    /// The comments on the song playing, for the right sidebar's Comments panel.
+    pub comments: Entity<Comments>,
     pub cover: Entity<Cover>,
     pub devices: Entity<Devices>,
     pub downloads: Entity<Downloads>,
@@ -301,15 +331,24 @@ pub struct Sonora {
     pub outputs: Entity<Outputs>,
     pub pins: Entity<Pins>,
     pub playback: Entity<Playback>,
+    pub portraits: Entity<Portraits>,
     pub sponsorblock: Entity<SponsorBlock>,
+    /// Takes songs marked as made by AI out of the queue. Nothing reads it; it is held so that
+    /// it keeps watching the queue.
+    pub ai_filter: Entity<AiFilter>,
     /// The window that mints YouTube's proof-of-origin token. Nothing reads it; it is held so
     /// that it keeps ticking.
     pub potoken: Entity<potoken::PoToken>,
+    /// The window where the listener passes a provider's anti-bot check. Nothing reads it; it is
+    /// held so that it keeps watching.
+    pub challenges: Entity<challenge::Challenges>,
     pub queue: Entity<Queue>,
     /// The internet radio stations of the Radio page.
     pub radio_stations: Entity<RadioStations>,
     /// The new releases of the followed artists.
     pub releases: Entity<Releases>,
+    /// The tracks the listener reposted to their followers.
+    pub reposts: Entity<Reposts>,
     pub requirements: Entity<Requirements>,
     pub scan: Entity<Scan>,
     pub scrobbling: Entity<Scrobbling>,
@@ -318,6 +357,7 @@ pub struct Sonora {
     pub updates: Entity<Updates>,
     pub usage: Entity<Usage>,
     pub wake: Entity<Wake>,
+    pub autostart: Entity<Autostart>,
 }
 
 impl Global for Sonora {}
@@ -388,6 +428,16 @@ pub fn init(
             cx,
         )
     });
+    let ai_filter = cx.new(|cx| {
+        AiFilter::new(
+            playback.clone(),
+            queue.clone(),
+            session.clone(),
+            settings.clone(),
+            &network,
+            cx,
+        )
+    });
     let downloads = cx.new(|cx| {
         Downloads::new(
             session.clone(),
@@ -439,6 +489,17 @@ pub fn init(
     let metal =
         cx.new(|cx| MetalDiscovery::new(session.clone(), scrobbling.clone(), io.clone(), cx));
     let empath = cx.new(|cx| Empath::new(session.clone(), io.clone(), cx));
+    let portraits = cx.new(|cx| Portraits::new(session.clone(), io.clone(), cx));
+    let reposts = cx.new(|cx| Reposts::new(session.clone(), io.clone(), cx));
+    let comments = cx.new(|cx| {
+        Comments::new(
+            playback.clone(),
+            session.clone(),
+            reposts.clone(),
+            io.clone(),
+            cx,
+        )
+    });
     let drm = cx.new(|cx| Drm::new(session.clone(), io.clone(), cx));
     let soloist = cx.new(|cx| Soloist::new(session.clone(), io.clone(), cx));
     let updates = cx.new(|cx| Updates::new(settings.clone(), io.clone(), cx));
@@ -456,8 +517,10 @@ pub fn init(
     let usage = cx.new(|cx| Usage::new(session.clone(), database, io.clone(), cx));
     let pins = cx.new(|cx| Pins::new(settings.clone(), library.clone(), session.clone(), cx));
     let potoken = potoken::attach(cx);
+    let challenges = challenge::attach(cx);
     let signal = cx.new(|cx| Signal::new(playback.clone(), outputs.clone(), equalizer.clone(), cx));
     let wake = cx.new(|cx| Wake::new(settings.clone(), playback.clone(), io.clone(), cx));
+    let autostart = cx.new(|cx| Autostart::new(settings.clone(), io.clone(), cx));
     let devices = cx.new(|cx| {
         Devices::new(
             playback.clone(),
@@ -491,21 +554,26 @@ pub fn init(
     })
     .detach();
     let links = cx.new(|cx| Links::new(session.clone(), devices.clone(), settings.clone(), cx));
+    let ahead = cx.new(|cx| Ahead::new(session.clone(), library.clone(), cx));
     let control = cx.new(|cx| Control::new(session.clone(), playback.clone(), library.clone(), cx));
     discord::attach(
         playback.clone(),
         settings.clone(),
         session.clone(),
         cover.clone(),
+        portraits.clone(),
         devices.clone(),
-        io,
         cx,
     );
 
     cx.set_global(Sonora {
+        ahead,
         sponsorblock,
+        ai_filter,
         session,
         control,
+        comments,
+        reposts,
         cover,
         devices,
         downloads,
@@ -523,7 +591,9 @@ pub fn init(
         outputs,
         pins,
         playback,
+        portraits,
         potoken,
+        challenges,
         queue,
         radio_stations,
         releases,
@@ -535,5 +605,6 @@ pub fn init(
         updates,
         usage,
         wake,
+        autostart,
     });
 }

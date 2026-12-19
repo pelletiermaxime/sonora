@@ -95,12 +95,8 @@ impl HttpClient for Client {
         Box::pin(async move {
             let (parts, body) = request.into_parts();
             let body = read(body)?;
-            let cacheable = parts.method == Method::GET
-                && !parts.headers.contains_key(AUTHORIZATION)
-                && !parts.headers.contains_key(COOKIE)
-                && !parts.headers.contains_key(RANGE);
 
-            let (status, bytes) = match cacheable {
+            let (status, bytes) = match shareable(&parts, body.as_deref()) {
                 true => {
                     let key = flight_key(&parts);
                     let (flight, start) = {
@@ -199,15 +195,40 @@ async fn cached(
 }
 
 /// Sends a request and reads the whole answer, with whether it is an image the disk cache may
-/// keep: one the server did not mark private or not to be stored.
+/// keep: one the server did not mark private or not to be stored. A GET or HEAD that loses its
+/// connection is sent once more, since a pooled connection the server already closed fails the
+/// first request put on it, and a cover that failed stays a placeholder while it is on screen.
 async fn fetch(
     client: &reqwest::Client,
     parts: Parts,
     body: Option<Vec<u8>>,
 ) -> Result<(StatusCode, Bytes, bool)> {
+    let again = matches!(parts.method, Method::GET | Method::HEAD).then(|| body.clone());
+    match (exchange(client, &parts, body).await, again) {
+        (Err(error), Some(body)) if dropped(&error) => {
+            log::debug!("http: sending again after a dropped connection: {error}");
+            Ok(exchange(client, &parts, body).await?)
+        }
+        (answer, _) => Ok(answer?),
+    }
+}
+
+/// Whether a request failed because its connection went away rather than because the server
+/// answered or the request ran out of time, so sending it again may succeed. Reqwest reports a
+/// body cut off after the headers as a decode error.
+fn dropped(error: &reqwest::Error) -> bool {
+    (error.is_request() || error.is_body() || error.is_decode()) && !error.is_timeout()
+}
+
+/// One round trip of [`fetch`].
+async fn exchange(
+    client: &reqwest::Client,
+    parts: &Parts,
+    body: Option<Vec<u8>>,
+) -> reqwest::Result<(StatusCode, Bytes, bool)> {
     let mut outgoing = client
-        .request(parts.method, parts.uri.to_string())
-        .headers(parts.headers);
+        .request(parts.method.clone(), parts.uri.to_string())
+        .headers(parts.headers.clone());
     if let Some(body) = body {
         outgoing = outgoing.body(body);
     }
@@ -228,7 +249,10 @@ async fn fetch(
                 value.eq_ignore_ascii_case("no-store") || value.eq_ignore_ascii_case("private")
             })
         });
-    let bytes = incoming.bytes().await?;
+    let bytes = incoming
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     Ok((status, bytes, is_image && !private))
 }
 
@@ -426,6 +450,16 @@ fn touch(path: &Path) {
     }
 }
 
+/// Whether a request may share another's flight and the disk cache: a GET whose answer rests on
+/// its url and headers alone. A body, credentials or a range make the answer the caller's own.
+fn shareable(parts: &Parts, body: Option<&[u8]>) -> bool {
+    parts.method == Method::GET
+        && body.is_none_or(<[u8]>::is_empty)
+        && !parts.headers.contains_key(AUTHORIZATION)
+        && !parts.headers.contains_key(COOKIE)
+        && !parts.headers.contains_key(RANGE)
+}
+
 /// What two cacheable GETs must have in common to share one flight: the url and every header,
 /// so a request that asks for another representation, through `Accept` or anything else, sends
 /// its own.
@@ -477,6 +511,22 @@ mod tests {
 
     fn modified(path: &Path) -> SystemTime {
         fs::metadata(path).unwrap().modified().unwrap()
+    }
+
+    /// A GET that carries a body has an answer of its own, so it neither shares a flight nor
+    /// reads or fills the disk cache, while one without a body does.
+    #[test]
+    fn a_get_with_a_body_is_not_shared() {
+        let get = || {
+            Request::get("https://example.com/cover")
+                .body(())
+                .unwrap()
+                .into_parts()
+                .0
+        };
+        assert!(shareable(&get(), None));
+        assert!(shareable(&get(), Some(&[][..])));
+        assert!(!shareable(&get(), Some(&b"query"[..])));
     }
 
     #[test]

@@ -92,6 +92,11 @@ const RELEASE_POLL: Duration = Duration::from_millis(20);
 /// double-buffers and the sound server adds a quantum on top, so this covers both.
 const DRAIN_BUFFERS: u32 = 4;
 
+/// How long a stream that plays through AVFoundation takes at most to play out what it holds.
+/// cpal keeps the device's latency plus a margin queued and grows that after underruns, up to a
+/// second.
+const SPATIAL_DRAIN: Duration = Duration::from_secs(1);
+
 /// The device stream every output in the process mixes into.
 /// It runs at the rate the device runs at and closes when the last output on it drops.
 static ACTIVE_DEVICE: Mutex<Weak<Device>> = Mutex::new(Weak::new());
@@ -221,6 +226,15 @@ pub struct Failure {
     /// Whether it is the chosen device, which gave way to the system's default, rather than the
     /// default itself, which leaves nothing playing.
     pub saved: bool,
+}
+
+/// How a program that plays on its own, such as Soloist, is pointed at one of Sonora's devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// A sound server's sink by name, which a PulseAudio client takes from `PULSE_SINK`.
+    Sink(String),
+    /// A Core Audio device UID on macOS or a WASAPI endpoint id on Windows.
+    Device(String),
 }
 
 /// A desktop sound server, which ALSA reaches only through the plugin its package installs.
@@ -446,6 +460,9 @@ struct Device {
     /// Whether the stream holds the device exclusively, which only Windows does.
     exclusive: bool,
 
+    /// Whether the stream plays through AVFoundation, so macOS offers Spatialize Stereo for it.
+    spatial: bool,
+
     /// Which outputs play on the stream, and whether it still runs for none of them.
     activity: Mutex<Activity>,
 }
@@ -519,15 +536,16 @@ impl Device {
     /// The stream on `device`, opened even if it is not the device `resolve_device` would pick,
     /// and exclusively when `exclusive` is set. This is how a device picked in settings is tried
     /// before the engines move onto it, so a device that will not open here, exclusively or at
-    /// all, is not recorded as failed, and nothing opens shared in its place.
-    fn open_now(device: cpal::Device, exclusive: bool) -> Result<Arc<Self>> {
+    /// all, is not recorded as failed, and nothing opens shared in its place. `spatial` says
+    /// whether it plays through AVFoundation, which the pick decides before it is chosen.
+    fn open_now(device: cpal::Device, exclusive: bool, spatial: bool) -> Result<Arc<Self>> {
         let _opening = DEVICE_OPEN.lock().unwrap_or_else(PoisonError::into_inner);
         let id = cpal_ident(&device).context("the output device has no id")?;
         let access = match exclusive {
             true => Access::OnlyExclusive,
             false => Access::Shared,
         };
-        Self::join_as(device, id, access)
+        Self::join_as(device, id, access, spatial)
     }
 
     /// `join`, recording a device that would not open so `resolve_device` skips it.
@@ -543,19 +561,25 @@ impl Device {
     }
 
     /// The open stream on `device`, or a new one, which opens exclusively when the device's
-    /// direct copy is chosen.
+    /// direct copy is chosen, and through AVFoundation on macOS when it is not.
     fn join(device: cpal::Device) -> Result<Arc<Self>> {
         let id = cpal_ident(&device).context("the output device has no id")?;
         let access = match exclusive_chosen(&id) {
             true => Access::Exclusive,
             false => Access::Shared,
         };
-        Self::join_as(device, id, access)
+        let spatial = wants_spatial(&id);
+        Self::join_as(device, id, access, spatial)
     }
 
-    /// The open stream on `device`, the one with id `id`, when it is open as `access` asks, or a
-    /// new one opened that way.
-    fn join_as(device: cpal::Device, id: String, access: Access) -> Result<Arc<Self>> {
+    /// The open stream on `device`, the one with id `id`, when it is open as `access` and
+    /// `spatial` ask, or a new one opened that way.
+    fn join_as(
+        device: cpal::Device,
+        id: String,
+        access: Access,
+        spatial: bool,
+    ) -> Result<Arc<Self>> {
         let wanted = DeviceSelection::lock().wanted_rate();
         // a stream that fell back to shared stays as long as the hold failure stands
         let exclusive = match access {
@@ -571,6 +595,7 @@ impl Device {
             open.info.id == id
                 && open.live()
                 && open.exclusive == exclusive
+                && open.spatial == spatial
                 && (open.exclusive || !output_rate::moved(&device, open.info.format.rate, wanted))
         }) {
             return Ok(open);
@@ -580,7 +605,7 @@ impl Device {
         // which is how a device another app had is retried
         sync_hold();
         wait_until_released(&id);
-        let open = Arc::new(Self::open_as(&device, &id, access)?);
+        let open = Arc::new(Self::open_as(&device, &id, access, spatial)?);
         *ACTIVE_DEVICE.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&open);
         spawn_watcher(Arc::downgrade(&open));
         DeviceSelection::lock().clear_failure(&id);
@@ -591,11 +616,11 @@ impl Device {
     /// Opens a new stream on `device` as `access` asks. An exclusive stream that may fall back
     /// opens shared when the device cannot be taken, and `Hold::taken` says why until a stream
     /// takes it again.
-    fn open_as(device: &cpal::Device, id: &str, access: Access) -> Result<Self> {
+    fn open_as(device: &cpal::Device, id: &str, access: Access, spatial: bool) -> Result<Self> {
         if access == Access::Shared {
-            return Self::open_when_free(device, id, false);
+            return Self::open_when_free(device, id, false, spatial);
         }
-        match Self::open_when_free(device, id, true) {
+        match Self::open_when_free(device, id, true, spatial) {
             Ok(open) => {
                 set_hold_failure(None);
                 Ok(open)
@@ -603,7 +628,7 @@ impl Device {
             Err(error) if access == Access::Exclusive => {
                 log::warn!("output: cannot take {id} for direct output: {error:#}");
                 set_hold_failure(Some(format!("{error:#}")));
-                Self::open_when_free(device, id, false)
+                Self::open_when_free(device, id, false, spatial)
             }
             Err(error) => Err(error),
         }
@@ -611,8 +636,9 @@ impl Device {
 
     /// Opens the device at the rate chosen in settings when it offers it, otherwise at the rate
     /// it runs at, so nothing between here and the hardware converts what Sonora plays. With
-    /// `exclusive` set it takes the device from every other app.
-    fn open(device: cpal::Device, id: String, exclusive: bool) -> Result<Self> {
+    /// `exclusive` set it takes the device from every other app, and with `spatial` set on macOS
+    /// it plays through AVFoundation.
+    fn open(device: cpal::Device, id: String, exclusive: bool, spatial: bool) -> Result<Self> {
         let (wanted, chosen) = {
             let selection = DeviceSelection::lock();
             (selection.wanted_rate(), selection.buffer)
@@ -626,6 +652,7 @@ impl Device {
                 failed,
                 stream,
                 true,
+                false,
             ));
         }
         let default = device
@@ -634,6 +661,8 @@ impl Device {
         let config = output_rate::config(&device, default, wanted);
         let frames = chosen.unwrap_or_else(|| BUFFER_FRAMES * rate_scale(config.sample_rate()));
         let rates = output_rate::rates(&device, &config);
+        #[cfg(target_os = "macos")]
+        let device = device.with_spatial_audio(spatial);
         let (stream, buffer) = open_stream(device, &id, &config, frames, &failed)?;
         stream.pause();
         let buffers = buffers(&config, buffer);
@@ -651,11 +680,23 @@ impl Device {
             buffers,
             sink: None,
         };
-        Ok(Self::new(info, failed, Stream::Shared(stream), false))
+        Ok(Self::new(
+            info,
+            failed,
+            Stream::Shared(stream),
+            false,
+            spatial,
+        ))
     }
 
     /// A device for a stream that has just opened, paused.
-    fn new(info: DeviceInfo, failed: Arc<AtomicBool>, stream: Stream, exclusive: bool) -> Self {
+    fn new(
+        info: DeviceInfo,
+        failed: Arc<AtomicBool>,
+        stream: Stream,
+        exclusive: bool,
+        spatial: bool,
+    ) -> Self {
         let sink = read_sink(&info.id);
         Self {
             info,
@@ -665,6 +706,7 @@ impl Device {
             sink: Mutex::new(sink),
             stream,
             exclusive,
+            spatial,
             activity: Mutex::default(),
         }
     }
@@ -708,7 +750,12 @@ impl Device {
     /// `EXCLUSIVE_WAIT` for an exclusive stream, which other apps keep busy too. The stream this
     /// one replaces can still be closing, which the system reports as the device being busy, and
     /// it is not a failure of the device.
-    fn open_when_free(device: &cpal::Device, id: &str, exclusive: bool) -> Result<Self> {
+    fn open_when_free(
+        device: &cpal::Device,
+        id: &str,
+        exclusive: bool,
+        spatial: bool,
+    ) -> Result<Self> {
         #[cfg(windows)]
         let wait = match exclusive {
             true => EXCLUSIVE_WAIT,
@@ -718,7 +765,7 @@ impl Device {
         let wait = RELEASE_WAIT;
         let deadline = Instant::now() + wait;
         loop {
-            match Self::open(device.clone(), id.to_owned(), exclusive) {
+            match Self::open(device.clone(), id.to_owned(), exclusive, spatial) {
                 Err(error) if is_busy(&error) && Instant::now() < deadline => {
                     thread::sleep(RELEASE_POLL);
                 }
@@ -756,7 +803,11 @@ impl Device {
     /// How long the stream takes to play out everything it may hold.
     fn drain(&self) -> Duration {
         let frames = f64::from(self.info.buffer * DRAIN_BUFFERS);
-        Duration::from_secs_f64(frames / f64::from(self.info.format.rate.max(1)))
+        let buffers = Duration::from_secs_f64(frames / f64::from(self.info.format.rate.max(1)));
+        match self.spatial {
+            true => buffers.max(SPATIAL_DRAIN),
+            false => buffers,
+        }
     }
 
     fn activity(&self) -> MutexGuard<'_, Activity> {
@@ -771,7 +822,8 @@ impl Device {
 
     /// Whether the stream has to reopen. That is when it reported an error, when `resolve_device`
     /// now picks another device or none at all, when it should now hold the device exclusively
-    /// or let it go, or when a shared device has switched to another sample rate.
+    /// or let it go, when it should now play through AVFoundation or stop doing so, or when a
+    /// shared device has switched to another sample rate.
     fn outdated(&self) -> bool {
         if self.failed.load(Ordering::Acquire) {
             return true;
@@ -783,6 +835,7 @@ impl Device {
         let id = self.info.id.as_str();
         cpal_ident(&device).as_deref() != Some(id)
             || self.exclusive != wants_exclusive(id)
+            || self.spatial != wants_spatial(id)
             || (!self.exclusive && output_rate::moved(&device, self.info.format.rate, wanted))
     }
 
@@ -993,15 +1046,12 @@ impl Output {
     /// Pauses the sink, and the shared stream once no other output plays and it has played out.
     pub fn pause(&self) {
         self.sink.pause();
-        if self.playing.swap(false, Ordering::Relaxed) {
-            self.device.rest();
-        }
+        self.rest();
     }
 
-    /// Rests the output while letting the sink drain retired chunks. Once the queue empties,
-    /// the chain skips the silence it supplies to the mixer.
-    pub fn stop(&self) {
-        self.sink.play();
+    /// Stops counting this output as playing, leaving the sink as it is, so the shared stream
+    /// pauses once no other output plays and it has played out.
+    pub fn rest(&self) {
         if self.playing.swap(false, Ordering::Relaxed) {
             self.device.rest();
         }
@@ -1131,14 +1181,16 @@ pub fn open(id: Option<&str>) -> Result<Opened> {
             .context("cannot take the device for direct output")?
             .context("the device is not connected")?;
     }
-    // on Windows a device's exclusive and shared streams shut each other out, so a stream of
-    // Sonora's own on it in the other mode has to close first, which it does once it is chosen
+    // on Windows a device's exclusive and shared streams shut each other out, and on macOS a
+    // direct pick plays without AVFoundation, so a stream of Sonora's own on it in the other
+    // mode has to close first, which it does once it is chosen
     let exclusive = cfg!(windows) && direct.is_some();
-    if cfg!(windows) && cpal_ident(&device).is_some_and(|id| open_in_other_mode(&id, exclusive)) {
+    let spatial = cfg!(target_os = "macos") && direct.is_none();
+    if cpal_ident(&device).is_some_and(|id| open_in_other_mode(&id, exclusive, spatial)) {
         return Ok(Opened { _device: None });
     }
     Ok(Opened {
-        _device: Some(Device::open_now(device, exclusive)?),
+        _device: Some(Device::open_now(device, exclusive, spatial)?),
     })
 }
 
@@ -1152,6 +1204,25 @@ pub fn choose_device(id: Option<String>) {
     }
     sync_hold_in_background();
     announce_device_changes();
+}
+
+/// How another program reaches the device chosen in settings, or `None` while Sonora follows the
+/// system's default, the device is not connected or nothing outside can share it. Asks the
+/// system, so call it off the UI thread.
+pub fn chosen_route() -> Option<Route> {
+    let id = DeviceSelection::lock().chosen.clone()?;
+    let route = route(&id)?;
+    find_device(&host(), &id)?;
+    Some(route)
+}
+
+/// How another program reaches the device with `id`, or `None` when it cannot share it: a device
+/// played on directly, or a sound card's own ALSA device.
+pub fn route(id: &str) -> Option<Route> {
+    if is_direct(id) {
+        return None;
+    }
+    route_of(id.parse().ok()?)
 }
 
 /// Whether this system can switch a device to the rate of each track, which is where the rate a
@@ -1321,21 +1392,29 @@ fn played_directly(id: &str) -> bool {
     if cfg!(windows) {
         return false;
     }
-    let chosen = DeviceSelection::lock().chosen.clone();
-    let direct = chosen
+    direct_chosen(id)
+        && (!cfg!(target_os = "macos") || Hold::lock().hog.as_ref().map(Hog::id) == Some(id))
+}
+
+/// Whether the device chosen in settings is the direct copy of the device with cpal id `id`.
+fn direct_chosen(id: &str) -> bool {
+    DeviceSelection::lock()
+        .chosen
         .as_deref()
-        .is_some_and(|chosen| is_direct(chosen) && plain(chosen) == id);
-    direct && (!cfg!(target_os = "macos") || Hold::lock().hog.as_ref().map(Hog::id) == Some(id))
+        .is_some_and(|chosen| is_direct(chosen) && plain(chosen) == id)
 }
 
 /// Whether a stream on the device with cpal id `id` opens exclusively: on Windows, when the
 /// device chosen is its direct copy.
 fn exclusive_chosen(id: &str) -> bool {
-    cfg!(windows)
-        && DeviceSelection::lock()
-            .chosen
-            .as_deref()
-            .is_some_and(|chosen| is_direct(chosen) && plain(chosen) == id)
+    cfg!(windows) && direct_chosen(id)
+}
+
+/// Whether a stream on the device with cpal id `id` plays through AVFoundation, so macOS offers
+/// Spatialize Stereo for it: on macOS, unless the device is chosen for direct output, which
+/// Sonora plays on untouched.
+fn wants_spatial(id: &str) -> bool {
+    cfg!(target_os = "macos") && !direct_chosen(id)
 }
 
 /// Whether a stream on the device with cpal id `id` should hold it exclusively now: its direct
@@ -1353,15 +1432,17 @@ fn set_hold_failure(failure: Option<String>) {
     }
 }
 
-/// Whether a stream of Sonora's own is open on the device with cpal id `id` exclusively when
-/// `exclusive` is not set, or shared when it is.
-fn open_in_other_mode(id: &str, exclusive: bool) -> bool {
+/// Whether a stream of Sonora's own is open on the device with cpal id `id` in another mode than
+/// `exclusive` and `spatial` ask for.
+fn open_in_other_mode(id: &str, exclusive: bool, spatial: bool) -> bool {
     // the lock is let go before the stream, whose drop can wait on the device
     let open = ACTIVE_DEVICE
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .upgrade();
-    open.is_some_and(|open| open.info.id == id && open.exclusive != exclusive)
+    open.is_some_and(|open| {
+        open.info.id == id && (open.exclusive != exclusive || open.spatial != spatial)
+    })
 }
 
 /// Opens the WASAPI device with cpal id `id` exclusively, at `wanted` when it takes it, with a
@@ -1757,6 +1838,20 @@ fn system_default(host: &cpal::Host) -> Option<String> {
         .and_then(|device| cpal_ident(&device))
 }
 
+/// How another program reaches the shared device `id`. Only a sound server's sink is shared on
+/// Linux.
+#[cfg(target_os = "linux")]
+fn route_of(id: cpal::DeviceId) -> Option<Route> {
+    (id.host() == cpal::HostId::PulseAudio).then(|| Route::Sink(id.id().to_owned()))
+}
+
+/// How another program reaches the shared device `id`, which cpal names by the same Core Audio
+/// UID or WASAPI endpoint id as the system does.
+#[cfg(not(target_os = "linux"))]
+fn route_of(id: cpal::DeviceId) -> Option<Route> {
+    Some(Route::Device(id.id().to_owned()))
+}
+
 /// The device saved as `id`, looked up on `host`, or on Linux on the ALSA host for a sound card's
 /// own device. `None` when it is not connected or `id` names nothing here.
 fn find_device(host: &cpal::Host, id: &str) -> Option<cpal::Device> {
@@ -1994,4 +2089,20 @@ fn is_busy(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<cpal::Error>()
         .is_some_and(|error| error.kind() == cpal::ErrorKind::DeviceBusy)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{Route, route};
+
+    #[test]
+    fn only_a_sound_server_sink_routes_on_linux() {
+        assert_eq!(
+            route("pulseaudio:alsa_output.usb-headset.analog-stereo"),
+            Some(Route::Sink("alsa_output.usb-headset.analog-stereo".into()))
+        );
+        assert_eq!(route("alsa:hw:CARD=PCH,DEV=0"), None);
+        assert_eq!(route("alsa:default"), None);
+        assert_eq!(route("not a device"), None);
+    }
 }

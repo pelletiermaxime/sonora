@@ -30,8 +30,7 @@ use bytes::Bytes;
 use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_RANGES, HeaderMap, RANGE};
 
-use crate::aac::Aac;
-use crate::decode::Media;
+use crate::decode::{self, Media};
 use crate::stream::{self, Body, Plain, Reader, Spool, Stream};
 
 /// How long one thing keeps being asked for, with the wait between asks doubling from
@@ -790,8 +789,7 @@ pub fn forward<R>(name: &str, id: &str, data: R) -> Option<rodio::Decoder<'stati
 where
     R: Read + Seek + Send + Sync + 'static,
 {
-    rodio::Decoder::builder()
-        .with_symphonia_decoder::<Aac>()
+    decode::builder()
         .with_data(Media::new(data))
         .with_seekable(false)
         .build()
@@ -829,6 +827,21 @@ pub fn flac_head(spool: &Spool) -> Option<Option<usize>> {
             return (at <= spool.len()).then_some(Some(at));
         }
     }
+}
+
+/// The bit depth and the sample rate in hertz a FLAC file names in its STREAMINFO block, which
+/// always comes first. `None` until the block has arrived, and for a file that does not start
+/// the way FLAC does.
+pub fn flac_format(spool: &Spool) -> Option<(u8, u32)> {
+    let mut head = [0u8; 22];
+    spool.read_at(0, &mut head).ok()?;
+    if !head.starts_with(b"fLaC") {
+        return None;
+    }
+    // Past the marker, the block's header and its block and frame sizes: the rate on twenty
+    // bits, the channel count on three, then the depth less one on five.
+    let packed = u32::from_be_bytes([head[18], head[19], head[20], head[21]]);
+    Some(((packed >> 4 & 0x1f) as u8 + 1, packed >> 12))
 }
 
 /// The `Range` header for a request from byte `at`, stopping before `until` when that is set.
@@ -912,6 +925,17 @@ mod tests {
         assert_eq!(flac_head(&spool(&file)), Some(Some(50)));
         assert_eq!(flac_head(&spool(&file[..20])), None, "still arriving");
         assert_eq!(flac_head(&spool(b"OggS\0\0\0\0")), Some(None));
+    }
+
+    #[test]
+    fn a_flac_file_names_its_bit_depth_and_rate() {
+        let mut file = flac();
+        file[18..22].copy_from_slice(&[0x17, 0x70, 0x03, 0x70]);
+        assert_eq!(flac_format(&spool(&file)), Some((24, 96_000)));
+        file[18..22].copy_from_slice(&[0x0a, 0xc4, 0x42, 0xf0]);
+        assert_eq!(flac_format(&spool(&file)), Some((16, 44_100)));
+        assert_eq!(flac_format(&spool(&file[..20])), None, "still arriving");
+        assert_eq!(flac_format(&spool(b"ID3\x04 and twenty more bytes")), None);
     }
 
     #[test]

@@ -12,6 +12,8 @@
   <a href="https://sonorahq.org/docs">Upstream docs</a>
   ·
   <a href="https://github.com/pelletiermaxime/sonora/releases">Fork releases</a>
+  ·
+  <a href="https://sonorahq.org/faq">FAQ</a>
 </p>
 
 [![Build](https://img.shields.io/github/actions/workflow/status/pelletiermaxime/sonora/ci.yml?style=flat-square&label=build)](https://github.com/pelletiermaxime/sonora/actions/workflows/ci.yml)
@@ -153,6 +155,13 @@ Linux native builds also need an ALSA bridge matching the sound server (`pipewir
 `pulseaudio-alsa`) and a Vulkan driver. The built-in browser needs WebKitGTK 4.1 or 4.0 on
 native Linux installations; Flatpak supplies WebKit through its GNOME runtime.
 
+### Nix
+
+Use `github:pelletiermaxime/sonora` as the flake input to build the fork from source.
+Building on macOS requires Xcode in the Nix store for the Metal shaders.
+The NixOS and Home Manager modules accept the new `settings.toml` tables under
+`programs.sonora.settings`, such as `playback.gapless = true`.
+
 ### Windows
 
 #### Installer
@@ -173,7 +182,7 @@ nix develop                    # optional: provides native development dependenc
 cargo run --locked --package sonora
 ```
 
-The Linux Cargo configuration uses mold; install it or run with `RUSTFLAGS=""` if unavailable.
+Linux builds use the toolchain's default linker.
 The Nix flake's default package builds the checked-out fork from source.
 
 The inherited [release workflow](https://github.com/pelletiermaxime/sonora/actions/workflows/release.yml)
@@ -203,26 +212,27 @@ in this repository rather than asking upstream to support the custom features.
 
 | Language | Translated | Coverage |
 | --- | --- | --- |
-| English (`en-US`) | 1661/1661 | 100% |
-| Deutsch (`de`) | 1426/1661 | 86% |
-| Español (`es`) | 1459/1661 | 88% |
-| Català (`ca`) | 1459/1661 | 88% |
-| Français (`fr`) | 1426/1661 | 86% |
-| Italiano (`it`) | 1426/1661 | 86% |
-| Bahasa Indonesia (`id`) | 1480/1661 | 89% |
-| 日本語 (`ja`) | 1426/1661 | 86% |
-| 한국어 (`ko`) | 1505/1661 | 91% |
-| Русский (`ru`) | 1428/1661 | 86% |
-| Українська (`uk`) | 1426/1661 | 86% |
-| Polski (`pl`) | 1426/1661 | 86% |
-| Čeština (`cs`) | 1501/1661 | 90% |
-| Português (Brasil) (`pt-BR`) | 1426/1661 | 86% |
-| Português (Portugal) (`pt-PT`) | 1426/1661 | 86% |
-| 简体中文 (`zh-CN`) | 1426/1661 | 86% |
-| Türkçe (`tr`) | 1426/1661 | 86% |
-| Shqip (`sq`) | 1426/1661 | 86% |
-| Tiếng Việt (`vi`) | 1426/1661 | 86% |
-| فارسی (`fa`) | 1434/1661 | 86% |
+| English (`en-US`) | 1851/1851 | 100% |
+| Deutsch (`de`) | 1430/1851 | 77% |
+| Español (`es`) | 1674/1851 | 90% |
+| Català (`ca`) | 1435/1851 | 78% |
+| Français (`fr`) | 1402/1851 | 76% |
+| Italiano (`it`) | 1402/1851 | 76% |
+| Bahasa Indonesia (`id`) | 1688/1851 | 91% |
+| 日本語 (`ja`) | 1402/1851 | 76% |
+| 한국어 (`ko`) | 1700/1851 | 92% |
+| Русский (`ru`) | 1481/1851 | 80% |
+| Українська (`uk`) | 1421/1851 | 77% |
+| Polski (`pl`) | 1402/1851 | 76% |
+| Čeština (`cs`) | 1503/1851 | 81% |
+| Português (Brasil) (`pt-BR`) | 1402/1851 | 76% |
+| Português (Portugal) (`pt-PT`) | 1402/1851 | 76% |
+| 简体中文 (`zh-CN`) | 1402/1851 | 76% |
+| 繁體中文 (`zh-TW`) | 1673/1851 | 90% |
+| Türkçe (`tr`) | 1694/1851 | 92% |
+| Shqip (`sq`) | 1402/1851 | 76% |
+| Tiếng Việt (`vi`) | 1402/1851 | 76% |
+| فارسی (`fa`) | 1688/1851 | 91% |
 
 <!-- i18n:end -->
 

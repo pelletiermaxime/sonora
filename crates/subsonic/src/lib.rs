@@ -12,11 +12,12 @@ use std::sync::Arc;
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
-    CollectionRadio, Downloads, Keeps, PlainDownloads, Playcounts, PlaylistCovers, PlaylistOrder,
-    PlaylistVisibility, Radio, RadioStations, ServerShares, SmartPlaylists, Transcodes,
+    ArtistBios, CollectionRadio, Downloads, Keeps, PlainDownloads, Playcounts, PlaylistArrival,
+    PlaylistCovers, PlaylistOrder, PlaylistVisibility, Radio, RadioStations, ServerShares,
+    SmartPlaylists, Transcodes,
 };
 use music::{
-    Catalog, Features, Libraries, Library, MusicApi as _, MusicProvider, PlaybackFactory,
+    Arrival, Catalog, Features, Libraries, Library, MusicApi as _, MusicProvider, PlaybackFactory,
     ProviderSession, RadioSeed, Shape, SignIn, credentials,
 };
 
@@ -147,13 +148,17 @@ impl SubsonicProvider {
 }
 
 /// What a Subsonic account offers. Playlist covers, smart playlists and share links depend on
-/// the server, so the sign-in asks it first and passes the answers in.
+/// the server, so the sign-in asks it first and passes the answers in. A playlist entry carries
+/// only the date its song reached the library, and an added song goes to the end, so playlists
+/// sort by Date added through their order.
 fn features(client: &Arc<SubsonicClient>, covers: bool, smart: bool, shares: bool) -> Features {
     Features::default()
+        .fact(ArtistBios)
         .with::<dyn Radio>(client.clone())
         .with::<dyn CollectionRadio>(client.clone())
         .with::<dyn PlaylistOrder>(client.clone())
         .with::<dyn PlaylistVisibility>(client.clone())
+        .fact(PlaylistArrival(Arrival::OldestFirst))
         .with::<dyn RadioStations>(client.clone())
         .with_if::<dyn PlaylistCovers>(covers, || client.clone())
         .with_if::<dyn SmartPlaylists>(smart, || client.clone())
@@ -213,6 +218,10 @@ impl MusicProvider for SubsonicProvider {
 
     fn slug(&self) -> &'static str {
         self.slug
+    }
+
+    fn kind(&self) -> &'static str {
+        SLUG
     }
 
     fn keeps_several(&self) -> bool {

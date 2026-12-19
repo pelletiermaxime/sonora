@@ -94,6 +94,45 @@ artist-favorite-songs-count = { $count ->
    *[other] { $count } skladeb v Oblíbených
 }
 artist-releases = Vydání
+release-countdown-heading = Odpočet do vydání
+release-countdown-left =
+    Vychází za { $days ->
+        [one] { $days } den
+        [few] { $days } dny
+       *[other] { $days } dní
+    }, { $hours ->
+        [one] { $hours } hodinu
+        [few] { $hours } hodiny
+       *[other] { $hours } hodin
+    }, { $minutes ->
+        [one] { $minutes } minutu
+        [few] { $minutes } minuty
+       *[other] { $minutes } minut
+    } a { $seconds ->
+        [one] { $seconds } sekundu
+        [few] { $seconds } sekundy
+       *[other] { $seconds } sekund
+    }
+release-countdown-days = { $count ->
+        [one] Den
+        [few] Dny
+       *[other] Dní
+    }
+release-countdown-hours = { $count ->
+        [one] Hodina
+        [few] Hodiny
+       *[other] Hodin
+    }
+release-countdown-minutes = { $count ->
+        [one] Minuta
+        [few] Minuty
+       *[other] Minut
+    }
+release-countdown-seconds = { $count ->
+        [one] Sekunda
+        [few] Sekundy
+       *[other] Sekund
+    }
 artist-filter-all = Vše
 artist-filter-singles = Singly
 artist-filter-eps = EP
@@ -161,28 +200,15 @@ search-saved =
 # song page
 song-eyebrow = Skladba
 song-view-album = Zobrazit album
-song-about = O této skladbě
-song-album = Album
 song-album-artist = Interpret alba
-song-released = Vydáno
-song-streams = Přehrání
 song-position = Pozice
 song-label = Vydavatelství
-song-popularity = Popularita
-song-disc-track = Disk { $disc }, skladba { $track }
-song-track = Skladba { $track }
 song-credits = Autoři
 song-performed-by = Účinkující
-song-details = Žánry a podrobnosti
-song-genres = Žánry
 song-tempo = Tempo
-song-moods = Nálady
-song-tags = Štítky
 song-language = Jazyk
-song-content = Obsah
 song-explicit = Explicitní
 song-local = Místní soubor
-song-clean = Bez vulgarismů
 artist-about = O interpretu
 artist-about-fallback = Prozkoumej populární skladby a vydání interpreta.
 artist-about-open = Přejít na interpreta
@@ -212,6 +238,7 @@ tags-composer = Skladatel
 tags-publisher = Vydavatel
 tags-isrc = ISRC
 tags-comment = Komentář
+tags-keep-dates = Zachovat datum souboru
 releases-eyebrow = Od interpretů, které sleduješ
 releases-checking = Kontroluje se { $done } z { $total } interpretů
 releases-filters = Typy vydání

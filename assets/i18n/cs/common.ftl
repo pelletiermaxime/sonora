@@ -47,7 +47,6 @@ unit-bpm = { $value } BPM
 unit-kbps = { $value } kb/s
 unit-gb = { $value } GB
 unit-mb = { $value } MB
-unit-fps = { $value } FPS
 unit-px = { $value } px
 runtime-seconds = { $seconds } s
 runtime-minutes = { $minutes } min { $seconds } s
@@ -272,3 +271,4 @@ nav-return-top = Zpět nahoru
 
 # power
 wake-reason = Hraje hudba
+autostart-reason = Otevřít Sonoru po přihlášení

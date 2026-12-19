@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Axis, Div, ElementId, Entity, Interactivity, MouseButton, MouseMoveEvent,
@@ -5,10 +7,10 @@ use gpui::{
 };
 
 use crate::button::Button;
-use crate::glass::{blurring, glass};
+use crate::glass::{Glass as _, blurring};
 use crate::glide::mark_scrolling;
 use crate::hold::{Hold, held};
-use crate::scrollbar::{Scrollbar, activate_middle_scroll, cancel_middle_scroll};
+use crate::scrollbar::{MiddleScroll, Scrollbar};
 use crate::theme::ActiveTheme as _;
 use crate::veil::effects;
 
@@ -47,6 +49,12 @@ pub struct Scroller {
     reflowed: bool,
     /// The child held where it stands on screen in place of what is at the top.
     keep: Option<usize>,
+    /// The key each direct child anchors its hold by, when it is not the child's position.
+    keys: Option<Vec<usize>>,
+    /// Chrome laid over the region where it stands rather than scrolled with the content.
+    overlay: Option<AnyElement>,
+    /// The offsets the reader's scroll glides through rather than lands in.
+    snap_past: Option<Range<Pixels>>,
 }
 
 impl Scroller {
@@ -70,6 +78,9 @@ impl Scroller {
             hold: None,
             reflowed: false,
             keep: None,
+            keys: None,
+            overlay: None,
+            snap_past: None,
         }
     }
 
@@ -98,6 +109,15 @@ impl Scroller {
     /// top, when a held region reflows. Lyrics keep the line being sung in view this way.
     pub fn keep(mut self, place: Option<usize>) -> Self {
         self.keep = place;
+        self
+    }
+
+    /// Anchors each direct child of a held region by the key at its position rather than by the
+    /// position itself, for content that stands one child for several items, such as a spacer
+    /// for a run of rows off screen. `keep` then names a key. Keys stay the same across frames
+    /// and differ between children.
+    pub fn keys(mut self, keys: Vec<usize>) -> Self {
+        self.keys = Some(keys);
         self
     }
 
@@ -178,6 +198,23 @@ impl Scroller {
         self.fade_bottom = height.max(Pixels::ZERO);
         self
     }
+
+    /// Lays `overlay` over the content and under the scrollbar, in the region's own place rather
+    /// than the content's, for chrome pinned over what scrolls by. It stays out of the content,
+    /// so it neither counts toward the scroll range nor takes a child's place in a hold. It
+    /// positions itself absolutely and is clipped to the region.
+    pub fn overlay(mut self, overlay: impl IntoElement) -> Self {
+        self.overlay = Some(overlay.into_any_element());
+        self
+    }
+
+    /// Keeps the region from standing inside the offsets of `band`, in the positive pixels
+    /// `Scrollbar::offset` reports. A scroll that would land inside it, by whatever input, glides
+    /// on through to the end it was heading for, in the same motion.
+    pub fn snap_past(mut self, band: Range<Pixels>) -> Self {
+        self.snap_past = Some(band);
+        self
+    }
 }
 
 impl Styled for Scroller {
@@ -218,13 +255,20 @@ impl RenderOnce for Scroller {
             hold,
             reflowed,
             keep,
+            keys,
+            overlay,
+            snap_past,
         } = self;
         let hold = hold.filter(|_| owns_scroll);
+        let key = |place: usize| match &keys {
+            Some(keys) => keys.get(place).copied().unwrap_or(place),
+            None => place,
+        };
         let children: Vec<AnyElement> = match hold {
             Some(_) => children
                 .into_iter()
                 .enumerate()
-                .map(|(place, child)| held(child_key(place), child).into_any_element())
+                .map(|(place, child)| held(child_key(key(place)), child).into_any_element())
                 .collect(),
             None => children,
         };
@@ -235,12 +279,13 @@ impl RenderOnce for Scroller {
             if let Some(top) = top_inset {
                 bar.set_track_top(top, cx);
             }
+            bar.snap_past(snap_past);
         });
         let scroll = bar.read(cx).scroll().clone();
-        // The offset runs negative as the content moves up, so it sits between minus the furthest
-        // it can go and zero. Half a pixel of slack keeps a rounded offset from fading an end.
+        // Read from the bar, which follows a self-scrolling `list` as well as a scrolled area.
+        // Half a pixel of slack keeps a rounded offset from fading an end.
         let (above, below, scrolled, remaining) = {
-            let (at, end) = (-scroll.offset().y, scroll.max_offset().y);
+            let (at, end) = (bar.read(cx).offset(), bar.read(cx).hidden());
             (
                 at > px(0.5),
                 end - at > px(0.5),
@@ -264,7 +309,8 @@ impl RenderOnce for Scroller {
         let presentation = bar.read(cx).presentation();
         let gliding = bar.clone();
 
-        let mut surface = middle_scroll(base, &bar)
+        let mut surface = base
+            .middle_scroll(&bar)
             .id(id)
             .size_full()
             .when(owns_scroll, |surface| {
@@ -275,10 +321,7 @@ impl RenderOnce for Scroller {
             })
             .on_scroll(move |event: &ScrollEvent, window, cx| {
                 mark_scrolling(cx);
-                match event.delta.precise() {
-                    true => gliding.update(cx, |bar, _| bar.stirred()),
-                    false => gliding.update(cx, |bar, _| bar.nudge(window)),
-                }
+                gliding.update(cx, |bar, _| bar.heard(event, window));
             })
             .children(children);
 
@@ -330,21 +373,29 @@ impl RenderOnce for Scroller {
                     )
                     .child(surface),
             )
+            .children(
+                overlay.map(|overlay| div().absolute().inset_0().overflow_hidden().child(overlay)),
+            )
             .child(bar)
     }
 }
 
-/// Adds browser-style middle-button auto-scrolling to a scrollable surface. A middle click
-/// turns the mode on until the next press of any button. A middle press that is held and
-/// dragged scrolls only while held, and `Root` ends it on the release. A middle press that a
-/// child handles itself, such as a text field pasting on Linux, does not start it. A middle
-/// press never moves focus or shows a pressed style on the children it passes through.
-pub fn middle_scroll(surface: Div, bar: &Entity<Scrollbar>) -> Div {
-    surface
-        .capture_any_mouse_down(|event, window, cx| {
+/// Browser-style middle-button auto-scrolling on a scrollable surface.
+pub trait MiddleScrolling: Sized {
+    /// Adds browser-style middle-button auto-scrolling to a scrollable surface. A middle click
+    /// turns the mode on until the next press of any button. A middle press that is held and
+    /// dragged scrolls only while held, and `Root` ends it on the release. A middle press that a
+    /// child handles itself, such as a text field pasting on Linux, does not start it. A middle
+    /// press never moves focus or shows a pressed style on the children it passes through.
+    fn middle_scroll(self, bar: &Entity<Scrollbar>) -> Self;
+}
+
+impl MiddleScrolling for Div {
+    fn middle_scroll(self, bar: &Entity<Scrollbar>) -> Self {
+        self.capture_any_mouse_down(|event, window, cx| {
             if event.button == MouseButton::Middle {
                 window.prevent_default();
-            } else if cancel_middle_scroll(cx) {
+            } else if MiddleScroll::cancel(cx) {
                 window.refresh();
                 cx.stop_propagation();
             }
@@ -356,9 +407,9 @@ pub fn middle_scroll(surface: Div, bar: &Entity<Scrollbar>) -> Div {
                     bar.middle_scroll_start(event.position, window, cx)
                 });
                 if started {
-                    activate_middle_scroll(&gliding, cx);
+                    MiddleScroll::activate(&gliding, cx);
                 } else {
-                    cancel_middle_scroll(cx);
+                    MiddleScroll::cancel(cx);
                 }
                 window.refresh();
                 cx.stop_propagation();
@@ -372,6 +423,7 @@ pub fn middle_scroll(surface: Div, bar: &Entity<Scrollbar>) -> Div {
                 });
             }
         })
+    }
 }
 
 /// The shape every control that floats over a scrolling region takes: a round bordered pill,
@@ -380,7 +432,7 @@ pub fn middle_scroll(surface: Div, bar: &Entity<Scrollbar>) -> Div {
 pub fn perched(button: Button, cx: &App) -> Div {
     let theme = *cx.theme();
     let button = match blurring(cx) {
-        true => glass(button, cx),
+        true => button.glass(cx),
         false => button.bg(theme.popover),
     };
 

@@ -2,9 +2,12 @@
 //! lyrics, and streams fetched with the proof-of-origin token `music::potoken` hands over.
 
 mod accounts;
+mod ai;
 mod auth;
 mod cast;
 mod client;
+mod comments;
+mod credits;
 mod genres;
 mod googlecast;
 mod links;
@@ -12,6 +15,7 @@ mod lounge;
 mod lyrics;
 mod playback;
 mod radio;
+mod releases;
 mod search;
 mod segments;
 mod sponsorblock;
@@ -25,13 +29,14 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use music::features::{
-    CollectionRadio, Downloads, Keeps, PlaylistArrival, PlaylistCovers, PlaylistVisibility,
-    Qualities, Radio, SkipSegments, SongArrival,
+    AiMarks, ArtistBios, CollectionRadio, Comments, Downloads, Keeps, NewReleases, PlaylistArrival,
+    PlaylistCovers, PlaylistOrder, PlaylistVisibility, PublicService, Qualities, Radio, ServiceIds,
+    SkipSegments, SongArrival, SongPages,
 };
 use music::{
-    AccountChoices, AccountKind, Arrival, Features, InputSource, MusicProvider, PlaybackFactory,
-    PromptSink, ProviderSession, RadioSeed, Shape, SignIn, SignInFailure, SignInProblem,
-    SignInPrompt, UserProfile, WebSignIn, credentials,
+    AccountChoices, AccountKind, Arrival, Features, Identity, InputSource, MusicProvider,
+    PlaybackFactory, PromptSink, ProviderSession, RadioSeed, Shape, SignIn, SignInFailure,
+    SignInProblem, SignInPrompt, UserProfile, WebSignIn, credentials,
 };
 use serde::{Deserialize, Serialize};
 use ytmusic::YtMusic;
@@ -62,6 +67,11 @@ enum Saved {
         authuser: usize,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         page_id: Option<String>,
+        /// Every account and channel the cookies reach, for the switch in settings. A sign-in
+        /// kept before the switch existed learns only the channels of its own Google account,
+        /// on its next restore.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        channels: Vec<accounts::Channel>,
     },
     Guest,
 }
@@ -195,6 +205,8 @@ impl YouTubeProvider {
             // otherwise.
             features: features(&client)
                 .with::<dyn PlaylistCovers>(client.clone())
+                .with::<dyn PlaylistOrder>(client.clone())
+                .with::<dyn NewReleases>(client.clone())
                 .fact(PlaylistArrival(Arrival::OldestFirst)),
             api: client,
         }
@@ -237,7 +249,8 @@ impl YouTubeProvider {
         let profile = wire::profile(account.identity.profile.clone());
         credentials::remove(&self.cookies);
         let api = self.cookie_client(&cookies, account.index, page_id.as_deref());
-        self.store_cookies(&cookies, account.index, page_id.clone())?;
+        let channels = found.iter().map(accounts::Account::channel).collect();
+        self.store_cookies(&cookies, account.index, page_id.clone(), channels)?;
         log::debug!(
             "youtube: cookie sign-in succeeded for authuser {} page {page_id:?}",
             account.index
@@ -245,23 +258,32 @@ impl YouTubeProvider {
         Ok(self.authenticated_session(api, profile, &cookies))
     }
 
-    fn store_cookies(&self, cookies: &str, authuser: usize, page_id: Option<String>) -> Result<()> {
+    fn store_cookies(
+        &self,
+        cookies: &str,
+        authuser: usize,
+        page_id: Option<String>,
+        channels: Vec<accounts::Channel>,
+    ) -> Result<()> {
         self.save(&Saved::Cookies {
             cookies: cookies.to_owned(),
             authuser,
             page_id,
+            channels,
         })
         .context("cannot store youtube cookies")
     }
 
     /// The session the stored cookies still hold, or nothing when YouTube refused them. A
     /// failure that only says the host was unreachable is handed back instead, so a run without
-    /// a network never reads as an account that went bad.
+    /// a network never reads as an account that went bad. The kept channels are brought up to
+    /// date with what the account switcher lists now.
     async fn restore_cookies(
         &self,
         cookies: &str,
         authuser: usize,
         page_id: Option<&str>,
+        channels: Vec<accounts::Channel>,
     ) -> Result<Option<ProviderSession>> {
         let api = self.cookie_client(cookies, authuser, page_id);
         let fresh = self
@@ -270,11 +292,37 @@ impl YouTubeProvider {
         if !fresh && let Err(error) = api.rotate_cookies().await {
             log::warn!("youtube: cannot rotate the stored cookies: {error:#}");
         }
-        match api.profile().await {
+        let (profile, listed) = tokio::join!(api.profile(), api.identities());
+        match profile {
             Ok(profile) => {
                 log::debug!(
                     "youtube: restored the session for authuser {authuser} page {page_id:?}"
                 );
+                let listed: Vec<accounts::Channel> = listed
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|identity| {
+                        accounts::Account {
+                            index: authuser,
+                            identity,
+                        }
+                        .channel()
+                    })
+                    .collect();
+                let refreshed = accounts::refresh(channels.clone(), authuser, listed);
+                // a sign-out or another channel picked while this restore ran stays as it is
+                let unchanged = matches!(
+                    self.saved(),
+                    Some(Saved::Cookies { authuser: kept, page_id: ref page, .. })
+                        if kept == authuser && page.as_deref() == page_id
+                );
+                if refreshed != channels
+                    && unchanged
+                    && let Err(error) =
+                        self.store_cookies(cookies, authuser, page_id.map(str::to_owned), refreshed)
+                {
+                    log::warn!("youtube: cannot keep the listed channels: {error:#}");
+                }
                 Ok(Some(self.authenticated_session(
                     api,
                     wire::profile(profile),
@@ -336,14 +384,22 @@ impl YouTubeProvider {
 /// but it lists the latest like first.
 fn features(client: &Arc<YouTubeClient>) -> Features {
     Features::default()
+        .fact(ArtistBios)
         .with::<dyn Radio>(client.clone())
         .with::<dyn CollectionRadio>(client.clone())
         .with::<dyn PlaylistVisibility>(client.clone())
         .with::<dyn SkipSegments>(client.clone())
+        .with::<dyn AiMarks>(Arc::new(ai::Marks::default()))
+        .with::<dyn Comments>(client.clone())
+        .with::<dyn SongPages>(client.clone())
         .fact(Keeps)
         .fact(Downloads)
         .fact(Qualities(playback::QUALITIES))
         .fact(SongArrival(Arrival::NewestFirst))
+        .fact(PublicService {
+            domain: "music.youtube.com",
+            ids: ServiceIds::YouTube,
+        })
 }
 
 /// Rotates the session cookies every `ROTATION` of wall-clock time, counted from `since`, for as
@@ -381,12 +437,15 @@ async fn pick<'a>(
 ) -> Result<&'a accounts::Account> {
     prompt(SignInPrompt::Accounts(AccountChoices {
         kind: AccountKind::Session,
-        accounts: found.iter().map(accounts::Account::choice).collect(),
+        accounts: found
+            .iter()
+            .map(|account| account.channel().choice())
+            .collect(),
     }));
     let picked = input.recv().await.context("sign-in was cancelled")?;
     found
         .iter()
-        .find(|account| account.id() == picked.trim())
+        .find(|account| account.channel().id() == picked.trim())
         .context("that account is no longer signed in")
 }
 
@@ -430,12 +489,49 @@ impl MusicProvider for YouTubeProvider {
         matches!(self.saved(), Some(Saved::Guest))
     }
 
+    fn identities(&self) -> Vec<Identity> {
+        let Some(Saved::Cookies {
+            authuser,
+            page_id,
+            channels,
+            ..
+        }) = self.saved()
+        else {
+            return Vec::new();
+        };
+        channels
+            .iter()
+            .map(|channel| Identity {
+                account: channel.choice(),
+                active: channel.is(authuser, page_id.as_deref()),
+            })
+            .collect()
+    }
+
+    /// Points the stored cookies at another of their channels. The rotating cookie store stays,
+    /// since every channel shares the one Google session.
+    fn choose_identity(&self, id: &str) -> Result<()> {
+        let Some(Saved::Cookies {
+            cookies, channels, ..
+        }) = self.saved()
+        else {
+            anyhow::bail!("no youtube account is stored");
+        };
+        let channel = channels
+            .iter()
+            .find(|channel| channel.id() == id)
+            .context("that channel is no longer listed")?;
+        let (authuser, page_id) = (channel.authuser, channel.page_id.clone());
+        self.store_cookies(&cookies, authuser, page_id, channels)
+    }
+
     fn offline_playback(&self) -> Option<Arc<dyn PlaybackFactory>> {
         let api = match self.saved()? {
             Saved::Cookies {
                 cookies,
                 authuser,
                 page_id,
+                ..
             } => self.cookie_client(&cookies, authuser, page_id.as_deref()),
             Saved::Guest => self.guest_client(),
         };
@@ -448,8 +544,9 @@ impl MusicProvider for YouTubeProvider {
                 cookies,
                 authuser,
                 page_id,
+                channels,
             }) => {
-                self.restore_cookies(&cookies, authuser, page_id.as_deref())
+                self.restore_cookies(&cookies, authuser, page_id.as_deref(), channels)
                     .await
             }
             Some(Saved::Guest) => {
@@ -497,6 +594,7 @@ impl MusicProvider for YouTubeProvider {
             domain: COOKIE_DOMAIN,
             proof: auth::PROOF,
             agent: None,
+            style: None,
         })
     }
 }

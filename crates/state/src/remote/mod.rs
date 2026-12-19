@@ -3,6 +3,7 @@ use std::ffi::c_void;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result};
@@ -37,6 +38,8 @@ const KEPT_COVERS: usize = 32;
 const COVER_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct Attached {
+    /// The window the Windows controls hang off, so a new main or mini window takes them over.
+    hwnd: Option<usize>,
     _remote: Entity<Remote>,
 }
 
@@ -64,8 +67,13 @@ enum Command {
 /// Publishes what plays to the system media controls and carries their requests back. The
 /// window handle is only read on Windows, where the controls hang off the window.
 pub fn attach(hwnd: Option<*mut c_void>, cx: &mut App) {
-    if cx.has_global::<Attached>() {
-        return;
+    let window = hwnd.map(|hwnd| hwnd as usize);
+    if let Some(attached) = cx.try_global::<Attached>() {
+        if !cfg!(windows) || attached.hwnd == window {
+            return;
+        }
+        // The old controls hang off a window that is closing, so new ones replace them.
+        cx.remove_global::<Attached>();
     }
     let (sender, receiver) = mpsc::unbounded_channel();
     let controls = match Controls::new(hwnd, sender, cx) {
@@ -82,7 +90,10 @@ pub fn attach(hwnd: Option<*mut c_void>, cx: &mut App) {
     let io = Io::global(cx);
     let remote = cx.new(|cx| Remote::new(controls, receiver, playback, queue, cover, io, cx));
     remote.update(cx, |remote, cx| remote.publish(cx));
-    cx.set_global(Attached { _remote: remote });
+    cx.set_global(Attached {
+        hwnd: window,
+        _remote: remote,
+    });
 }
 
 pub struct Remote {
@@ -98,7 +109,7 @@ pub struct Remote {
     length: Option<Duration>,
     /// The title, artists and album last handed to the widget. A radio station renames its track
     /// with every song it plays, under the same id.
-    named: Option<(String, String, String)>,
+    named: Option<(String, Arc<str>, Arc<str>)>,
     reported: Option<PlaybackState>,
     /// The position last handed to the widget. macOS runs its own clock from it, so it is not
     /// moved by the ticks that are not sent there.
@@ -318,7 +329,7 @@ impl Remote {
     fn artwork_url<'a>(&self, track: &'a Track, cx: &'a App) -> Option<&'a str> {
         track
             .album_id
-            .as_deref()
+            .as_ref()
             .and_then(|album| self.cover.read(cx).large_for(album))
             .or(track.cover.as_deref())
     }

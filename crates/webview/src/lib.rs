@@ -49,12 +49,13 @@ use unsupported as platform;
 /// whose cookie store asks for a URL. The window is done as soon as the cookies for `domain`
 /// carry at least one of the `proof` names.
 ///
-/// Two kinds of window fit this. A sign-in window is shown and carries no script: the user works
-/// through the provider's pages and the proof cookies are the session. A scripted window runs
-/// `script` on every page it loads and leaves the answer in a cookie named in `proof`. It is
-/// hidden unless `interactive` requests user verification. Scripted windows do not retry the
-/// navigation to recover a sign-in hand-off. A reading window has no script and an empty proof
-/// list; it stays open until the user closes it.
+/// Three kinds of window fit this. A sign-in window is shown and carries no script: the user works
+/// through the provider's pages and the proof cookies are the session. A background window is
+/// hidden and runs `script` on every page it loads, which does its work and leaves the answer in
+/// a cookie named in `proof`. A check window is shown: the user answers the page, and its own
+/// script or `script` leaves the answer in the proof cookie. Only a sign-in has a hand-off that
+/// can be skipped, so only that one is ever loaded again, see `sign_in`.
+/// A reading window has an empty proof list and stays open until closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub url: String,
@@ -68,26 +69,20 @@ pub struct Target {
     /// presents the engine's own agent.
     pub agent: Option<String>,
     /// Javascript to run in every page the window loads, before the page's own scripts. A window
-    /// with one stays hidden unless `interactive` is set.
+    /// with one is a scripted window, which keeps the engine's own agent unless `agent` names
+    /// one.
     pub script: Option<String>,
-    /// Shows a scripted page for user interaction instead of keeping it hidden.
-    /// Interactive pages retain the browser engine's own user agent by default.
-    pub interactive: bool,
-    /// Starts off-screen while a script decides whether user interaction is needed.
-    /// The caller can reveal the existing page with `Page::show` without reloading it.
-    pub hidden: bool,
-}
-
-impl Target {
-    /// Whether this target runs app code and must avoid the sign-in navigation retry.
-    pub(crate) fn scripted(&self) -> bool {
-        self.script.is_some()
-    }
-
-    /// Whether the user must be able to see and interact with this page.
-    pub(crate) fn visible(&self) -> bool {
-        !self.hidden && (self.interactive || !self.scripted())
-    }
+    /// CSS laid over the pages of `domain` the window shows, and over no other site's, for a
+    /// sign-in form the provider's site lays out for a wider window. Unlike `script`, it leaves
+    /// the window's agent alone.
+    pub style: Option<String>,
+    /// Whether the window is put on the screen. A sign-in or a check the user answers is; a page
+    /// that only runs its script in the background is not.
+    pub shown: bool,
+    /// Whether the window is a sign-in. A sign-in's hand-off can be skipped and leave a page of
+    /// the domain without the proof cookies, so that page is loaded again once. Every other
+    /// window has nothing to recover and is left as it is.
+    pub sign_in: bool,
 }
 
 /// One cookie as the page holds it. `domain` keeps the leading dot when the browser stored one.
@@ -149,7 +144,7 @@ impl Page {
     /// Dimensions use the backend's window units; absent bounds keep the default size.
     pub fn open_on_display(target: Target, available: Option<(i32, i32)>) -> Result<Self> {
         let window = platform::Window::open(&target, available)?;
-        let shown = target.visible();
+        let shown = target.shown;
         Ok(Self {
             target,
             window,
@@ -233,10 +228,11 @@ impl Page {
 
     /// Loads the sign-in url again when the page is on the provider's domain without a session,
     /// once. Any page of the domain counts, not only the landing: a skipped hand-off can end on
-    /// an error page of the provider's just as well. A scripted window has no hand-off to
-    /// recover, and reloading would only throw away the work its script is in the middle of.
+    /// an error page of the provider's just as well. A window that is not a sign-in has no
+    /// hand-off to recover, and reloading would only throw away the work a check is in the
+    /// middle of.
     fn retry(&mut self) {
-        if self.retried || self.target.scripted() {
+        if self.retried || !self.target.sign_in {
             return;
         }
         let Some(host) = self.window.host() else {
@@ -249,6 +245,25 @@ impl Page {
         self.retried = true;
         self.window.load(&self.target.url);
     }
+}
+
+/// The page script that lays `target`'s style over the pages of its domain, for a backend to add
+/// beside the target's own script. A style element is the one way all three engines take a style
+/// sheet, and it is in place before the page draws. `None` when the target has no style.
+pub(crate) fn styling(target: &Target) -> Option<String> {
+    let style = target.style.as_deref()?;
+    // Rust's quoting of a string is valid JavaScript for one too.
+    Some(format!(
+        "(() => {{
+  if (location.hostname !== {domain:?}) return;
+  const style = document.createElement('style');
+  style.textContent = {style:?};
+  const place = () => (document.head ?? document.documentElement).append(style);
+  if (document.documentElement) place();
+  else document.addEventListener('DOMContentLoaded', place, {{ once: true }});
+}})();",
+        domain = target.domain,
+    ))
 }
 
 /// Joins the cookies a browser would send to `domain` into a `Cookie` header value.

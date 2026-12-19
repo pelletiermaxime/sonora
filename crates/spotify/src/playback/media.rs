@@ -24,7 +24,7 @@ use engine::{self, Fetch, Loudness};
 use music::Quality;
 use music::vault::{Recording, Shelf};
 use music::{Ask, Encoding, PlaybackFactory, TrackId};
-use sound::decode::{Decoded, Media as Decodable};
+use sound::decode::{self, Decoded, Media as Decodable};
 use sound::ranged::{self, Address, Reach, Resuming, Span};
 use sound::stream::{Body, Source, Stream};
 
@@ -124,7 +124,8 @@ struct Fetching {
 
 /// The CDN download of a track that started from its head file. It holds the body back until the
 /// key arrives, then decrypts it and drops the part the head already holds. A refused key breaks
-/// the stream, so the track ends where its head does.
+/// the stream, so a playing track ends where its head does, and one still waiting to play is
+/// spoiled and fetched again.
 struct Late<S> {
     source: S,
     deferred: Arc<Deferred>,
@@ -278,6 +279,13 @@ impl Fetch for Audio {
         }
     }
 
+    fn spoiled(&self, loaded: &Loaded) -> bool {
+        loaded
+            .deferred
+            .as_ref()
+            .is_some_and(|deferred| deferred.refused())
+    }
+
     fn refused(&self, error: &anyhow::Error) -> bool {
         if error.downcast_ref::<AudioKeyError>() == Some(&AudioKeyError::Denied) {
             soloist::denied();
@@ -302,8 +310,7 @@ impl Fetch for Audio {
             })
         });
         media.seek(SeekFrom::Start(0)).ok()?;
-        let mut builder = rodio::Decoder::builder()
-            .with_symphonia_decoder::<sound::aac::Aac>()
+        let mut builder = decode::builder()
             .with_data(Decodable::new(BufReader::new(media)))
             .with_seekable(len.is_some())
             .with_gapless(true);
@@ -802,6 +809,11 @@ impl Deferred {
         }
     }
 
+    /// Whether Spotify refused the key, which leaves the track nothing past its head.
+    fn refused(&self) -> bool {
+        matches!(*self.grant.borrow(), Grant::Refused(_))
+    }
+
     /// Records how the fetch ended, unless the track was given up on first.
     fn settle(&self, grant: Grant) {
         self.grant.send_if_modified(|held| {
@@ -893,5 +905,36 @@ mod tests {
         let mut ranged = Vec::new();
         Unlocked::at(&key, 19).feed(&bytes[19..], &mut ranged);
         assert_eq!(ranged, whole[19..]);
+    }
+
+    /// Only a refused key spoils a track that started from its head. One still on its way
+    /// must not, or every preload would be fetched twice.
+    #[test]
+    fn only_a_refused_key_spoils_a_headed_track() {
+        let audio = Audio {
+            shelf: None,
+            session: None,
+        };
+        let facts = Facts {
+            metadata: String::new(),
+            format: 2,
+            file_id: String::new(),
+            key: None,
+        };
+        let spoiled = |grant: Grant| {
+            let deferred = Arc::new(Deferred {
+                grant: watch::Sender::new(Grant::Waiting),
+            });
+            deferred.settle(grant);
+            let loaded = Loaded {
+                deferred: Some(deferred),
+                ..Loaded::from_facts(&facts, None)
+            };
+            audio.spoiled(&loaded)
+        };
+        assert!(!spoiled(Grant::Waiting));
+        assert!(!spoiled(Grant::Granted([0; 16])));
+        assert!(!spoiled(Grant::GaveUp));
+        assert!(spoiled(Grant::Refused("throttled".to_owned())));
     }
 }

@@ -53,8 +53,8 @@ const TONE_STEP: f64 = 0.5;
 const TONE_REST: f64 = 0.75;
 
 /// The equalizer's own screen. Simple mode shows the sound picker, undo, the response graph
-/// and the bass and treble sliders, and advanced mode trades the sliders for the preamp and a
-/// group each for the filters, the device rules and Equalizer APO text in and out.
+/// and the bass and treble sliders, and advanced mode trades the sliders for the preamp, the
+/// limiter and a group each for the filters, the device rules and Equalizer APO text in and out.
 pub(crate) struct EqualizerView {
     equalizer: Entity<Equalizer>,
     settings: Entity<AppSettings>,
@@ -117,6 +117,7 @@ struct Drawn {
     on: bool,
     history: (bool, bool),
     preamp: f64,
+    limiter: bool,
     output: Option<OutputId>,
     port: Option<Port>,
     /// What the device rules' menu offers.
@@ -252,6 +253,7 @@ impl EqualizerView {
             on: equalizer.enabled(),
             history: equalizer.history(),
             preamp: equalizer.preamp_db(),
+            limiter: equalizer.limiter(),
             output: outputs.binding_key(),
             port: outputs
                 .playing_sink()
@@ -422,28 +424,23 @@ impl EqualizerView {
     /// The Simple and Advanced switch, at the end of the sound group's heading. The choice is
     /// remembered across launches.
     fn mode(&self, advanced: bool, cx: &mut Context<Self>) -> AnyElement {
-        let mode = |id: &'static str, label: SharedString, choice: bool| {
-            Button::new(id)
-                .small()
-                .ghost()
-                .label(label)
-                .selected(advanced == choice)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.settings.update(cx, |settings, cx| {
-                        settings.set_equalizer_advanced(choice, cx)
-                    })
-                }))
-        };
-        let modes = [
-            mode("equalizer-simple", t!("equalizer-simple"), false),
-            mode("equalizer-advanced", t!("equalizer-advanced"), true),
-        ];
-
-        TabBar::new("equalizer-mode")
-            .name(t!("equalizer-mode"))
-            .flex_none()
-            .items(modes)
-            .into_any_element()
+        TabBar::segmented(
+            "equalizer-mode",
+            [
+                (false, t!("equalizer-simple")),
+                (true, t!("equalizer-advanced")),
+            ],
+            advanced,
+            cx.listener(|this, choice: &bool, _, cx| {
+                let choice = *choice;
+                this.settings.update(cx, |settings, cx| {
+                    settings.set_equalizer_advanced(choice, cx)
+                })
+            }),
+        )
+        .name(t!("equalizer-mode"))
+        .flex_none()
+        .into_any_element()
     }
 
     /// The top of the sound group: its heading, then the one picker for every preset and profile
@@ -545,13 +542,31 @@ impl EqualizerView {
             .into_any_element()
     }
 
-    /// The bottom of the sound group under the graph and the meter: the preamp's row in
-    /// advanced mode, and the bass and treble sliders in simple mode.
+    /// The bottom of the sound group under the graph and the meter: the preamp's and the
+    /// limiter's rows in advanced mode, and the bass and treble sliders in simple mode.
     fn below(&mut self, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.settings.read(cx).equalizer_advanced() {
-            true => self.preamp_row(cx),
+            true => div()
+                .flex()
+                .flex_col()
+                .child(self.preamp_row(cx))
+                .child(self.limiter_row(cx))
+                .into_any_element(),
             false => self.tone_rows(cx),
         }
+    }
+
+    /// The limiter's row, which turns peaks over full scale down instead of letting them clip.
+    fn limiter_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.equalizer.read(cx).limiter();
+        let switch =
+            Switch::new("equalizer-limiter", on).on_click(cx.listener(move |this, _, _, cx| {
+                this.equalizer
+                    .update(cx, |equalizer, cx| equalizer.set_limiter(!on, cx))
+            }));
+        Row::switch(t!("equalizer-limiter"), switch)
+            .detail(t!("equalizer-limiter-detail"))
+            .into_any_element()
     }
 
     /// The groups only advanced mode shows, the filters, the device rules and Equalizer APO text
@@ -803,16 +818,18 @@ impl Render for EqualizerView {
                 this.child(Part::shown(&parts.advanced, cx))
             });
 
-        settings::frame(
-            &Destination::Equalizer,
-            settings::Heading::default(),
-            "equalizer-page",
-            &self.scrollbar,
-            body,
-            window,
-            cx,
-        )
-        .children(self.name_dialog(cx))
+        div()
+            .relative()
+            .size_full()
+            .child(
+                settings::SettingsFrame::new(
+                    "equalizer-page",
+                    &self.scrollbar,
+                    Destination::Equalizer,
+                )
+                .child(body),
+            )
+            .children(self.name_dialog(cx))
     }
 }
 
@@ -836,7 +853,7 @@ fn heading(
         .justify_between()
         .gap_4()
         .mb(theme.metrics.pad)
-        .child(settings::group_heading(label, Some(icon), cx).mb_0())
+        .child(ui::Label::new(label).eyebrow().icon(icon))
         .children(action)
 }
 

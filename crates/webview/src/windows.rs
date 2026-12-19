@@ -20,9 +20,9 @@ use windows::Win32::Foundation::{E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RE
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
-    GetSystemMetrics, IsWindow, MINMAXINFO, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE,
-    SW_SHOW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_GETMINMAXINFO, WM_NCDESTROY, WM_SIZE,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    GetSystemMetrics, IsWindow, MINMAXINFO, PostMessageW, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_SHOW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_GETMINMAXINFO, WM_NCDESTROY,
+    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{GUID, Interface as _, PCWSTR, PWSTR, w};
 
@@ -51,24 +51,37 @@ struct Browser {
     cookies: webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2CookieManager,
 }
 
+/// How this target presents its browser engine to the site.
+enum UserAgent {
+    Native,
+    Browser,
+    Custom(String),
+}
+
 impl Window {
     pub(crate) fn open(target: &Target, available: Option<(i32, i32)>) -> Result<Self> {
         let hwnd = create_window(target, available)?;
         let browser = Rc::new(RefCell::new(None));
+        let agent = match &target.agent {
+            Some(agent) => UserAgent::Custom(agent.clone()),
+            None if target.sign_in && target.script.is_none() => UserAgent::Browser,
+            None => UserAgent::Native,
+        };
         let begun = begin_environment(
             hwnd,
             &target.url,
             target.script.clone(),
-            target.interactive,
+            crate::styling(target),
+            agent,
             Rc::downgrade(&browser),
         );
         if let Err(error) = begun {
             let _ = unsafe { DestroyWindow(hwnd) };
             return Err(error);
         }
-        // A background scripted window is never looked at. WebView2 renders into a host that was never
+        // A background window is never looked at. WebView2 renders into a host that was never
         // shown all the same, so it stays hidden.
-        if target.visible() {
+        if target.shown {
             let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
         }
 
@@ -187,12 +200,15 @@ impl Window {
         }
     }
 
+    /// Closes the view now and leaves destroying the host to the message loop. Destroying a
+    /// window in front activates Sonora's window at once, and GPUI cannot take that while the
+    /// caller is inside an update.
     pub(crate) fn close(&self) {
         if let Some(browser) = self.browser.borrow_mut().take() {
             let _ = unsafe { browser.controller.Close() };
         }
         if !self.closed() {
-            let _ = unsafe { DestroyWindow(self.hwnd) };
+            let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
         }
     }
 }
@@ -208,7 +224,8 @@ fn begin_environment(
     hwnd: HWND,
     url: &str,
     script: Option<String>,
-    native_agent: bool,
+    style: Option<String>,
+    agent: UserAgent,
     browser: Weak<RefCell<Option<Browser>>>,
 ) -> Result<()> {
     let url = url.to_string();
@@ -218,7 +235,7 @@ fn begin_environment(
                 .context("WebView2 could not create an environment")
                 .and_then(|()| environment.context("WebView2 returned no environment"))
                 .and_then(|environment| {
-                    begin_controller(environment, hwnd, url, script, native_agent, browser)
+                    begin_controller(environment, hwnd, url, script, style, agent, browser)
                 });
             if let Err(error) = result {
                 fail(hwnd, error);
@@ -257,7 +274,8 @@ fn begin_controller(
     hwnd: HWND,
     url: String,
     script: Option<String>,
-    native_agent: bool,
+    style: Option<String>,
+    agent: UserAgent,
     browser: Weak<RefCell<Option<Browser>>>,
 ) -> Result<()> {
     let environment = environment
@@ -283,7 +301,8 @@ fn begin_controller(
                         hwnd,
                         &url,
                         script.as_deref(),
-                        native_agent,
+                        style.as_deref(),
+                        &agent,
                         &browser,
                     )
                 });
@@ -303,7 +322,8 @@ fn finish_controller(
     hwnd: HWND,
     url: &str,
     script: Option<&str>,
-    native_agent: bool,
+    style: Option<&str>,
+    agent: &UserAgent,
     browser: &Weak<RefCell<Option<Browser>>>,
 ) -> Result<()> {
     let Some(browser) = browser.upgrade() else {
@@ -316,13 +336,15 @@ fn finish_controller(
     }
 
     let view = unsafe { controller.CoreWebView2() }.context("cannot open the sign-in webview")?;
-    // Scripted and interactive pages keep the runtime agent so attestation matches the engine.
-    if !native_agent && script.is_none() {
+    if !matches!(agent, UserAgent::Native) {
         let settings = unsafe { view.Settings() }.context("cannot read webview settings")?;
         let settings = settings
             .cast::<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings2>()
             .context("the installed WebView2 runtime cannot set a user agent")?;
-        let user_agent = browser_user_agent(&settings)?;
+        let user_agent = match agent {
+            UserAgent::Custom(agent) => wide(agent),
+            _ => browser_user_agent(&settings)?,
+        };
         unsafe { settings.SetUserAgent(PCWSTR(user_agent.as_ptr())) }
             .context("cannot set the sign-in user agent")?;
     }
@@ -331,7 +353,7 @@ fn finish_controller(
         .context("the installed WebView2 runtime cannot read cookies")?;
     let cookies = unsafe { view2.CookieManager() }.context("cannot open the cookie store")?;
 
-    if let Some(script) = script {
+    for script in script.into_iter().chain(style) {
         inject(&view, script)?;
     }
     resize(controller.clone(), hwnd);

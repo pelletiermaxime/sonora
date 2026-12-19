@@ -6,11 +6,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use artwork::{ArtworkQuery, ArtworkSearch};
 use discord_rich_presence::{DiscordIpc, activity};
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
-use music::{MediaKind, MusicProvider, Track, TrackId};
+use music::features::PublicService;
+use music::{ItemId, MediaKind, MusicProvider, Track, TrackId};
 use tokio::sync::watch;
 
 use crate::{
-    AppSettings, Cover, Devices, DiscordName, Io, Playback, Session, SessionEvent, Shelf, join,
+    AppSettings, Cover, Devices, DiscordBadge, DiscordName, Io, Playback, Portraits, Session,
+    SessionEvent, Shelf, join,
 };
 
 #[cfg(unix)]
@@ -29,8 +31,14 @@ const SWITCH_DEBOUNCE: Duration = Duration::from_secs(1);
 const MAX_START_DRIFT_SECONDS: u64 = 2;
 const MAX_TEXT_UTF16_UNITS: usize = 128;
 const MAX_IMAGE_UTF16_UNITS: usize = 300;
+/// The longest link Discord takes behind a line or a picture of the status.
+const MAX_LINK_UTF16_UNITS: usize = 256;
 /// What the status says when it names the music rather than a service.
 const MUSIC: &str = "Music";
+/// The key of Sonora's icon among the images uploaded to the Discord application, and its
+/// tooltip.
+const SONORA_KEY: &str = "sonora";
+const SONORA: &str = "Sonora";
 /// Where the Sonora button sends a friend who presses it.
 const SONORA_URL: &str = "https://sonorahq.org";
 /// How long an uploaded cover is shown before it is uploaded again. The cover server keeps it for
@@ -51,11 +59,12 @@ pub(crate) fn attach(
     settings: Entity<AppSettings>,
     session: Entity<Session>,
     cover: Entity<Cover>,
+    portraits: Entity<Portraits>,
     devices: Entity<Devices>,
-    io: Io,
     cx: &mut App,
 ) {
-    let discord = cx.new(|cx| Discord::new(playback, settings, session, cover, devices, io, cx));
+    let discord =
+        cx.new(|cx| Discord::new(playback, settings, session, cover, portraits, devices, cx));
     cx.set_global(Attached { _discord: discord });
 }
 
@@ -68,7 +77,9 @@ enum Shown {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Presence {
-    source: Option<Source>,
+    /// What the status calls itself, or `None` for Discord's own name, which is Sonora.
+    listening: Option<String>,
+    badge: Option<Badge>,
     details: String,
     state: Option<String>,
     image: Option<String>,
@@ -76,6 +87,16 @@ struct Presence {
     started_at: Option<i64>,
     ends_at: Option<i64>,
     buttons: Option<Vec<Button>>,
+    links: Links,
+}
+
+/// The pages the lines and the cover of the status open when clicked: the song from its title,
+/// the first artist from the artist line and the album from the cover.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Links {
+    track: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
 }
 
 /// A link under the status. Discord shows at most two, and only to other people, so the user
@@ -86,15 +107,12 @@ struct Button {
     url: String,
 }
 
-/// The provider a track came from, as the presence shows it. `badge` is the provider slug, which
-/// doubles as the key of the image uploaded to the Discord application, and is left out when the
-/// badge is turned off. `listening` is what the status calls itself and follows the setting;
-/// `name` is the badge tooltip and is always the provider's own name.
+/// The small picture on the cover: an image key uploaded to the Discord application, such as a
+/// provider slug, or the https url of an artist's picture, with its tooltip.
 #[derive(Clone, Debug, PartialEq)]
-struct Source {
-    badge: Option<&'static str>,
-    listening: Option<String>,
-    name: &'static str,
+struct Badge {
+    image: String,
+    text: String,
 }
 
 #[derive(Default)]
@@ -132,6 +150,7 @@ struct Discord {
     settings: Entity<AppSettings>,
     session: Entity<Session>,
     cover: Entity<Cover>,
+    portraits: Entity<Portraits>,
     devices: Entity<Devices>,
     sender: watch::Sender<Shown>,
     timing: Timing,
@@ -141,12 +160,12 @@ struct Discord {
     found: HashMap<ArtworkQuery, Option<String>>,
     /// The query whose search failed last, which counts as a miss until another search starts.
     failed: Option<ArtworkQuery>,
-    /// Covers uploaded from the provider's own art, by server and album, with when they went up.
+    /// Covers uploaded from the provider's own art, by server and source picture, with when they
+    /// went up.
     uploaded: HashMap<String, (String, Instant)>,
     /// When a tick should refresh the uploaded cover in the current presence.
     upload_expires_at: Option<Instant>,
-    /// The album whose upload failed last, which falls back to the search until another upload
-    /// starts.
+    /// The upload that failed last, which falls back to the search until another upload starts.
     upload_failed: Option<String>,
     /// The search or upload the last presence went without, taken by `look_up` once it is
     /// published.
@@ -154,6 +173,9 @@ struct Discord {
     /// The search or upload still running, so a presence published meanwhile does not start it
     /// twice.
     asked: Option<Wanted>,
+    /// The artist whose picture the last presence went without, asked of `portraits` once it is
+    /// published.
+    portrait: Option<ItemId>,
     lookup: Option<Task<()>>,
     _worker: Task<()>,
 }
@@ -182,10 +204,11 @@ impl Discord {
         settings: Entity<AppSettings>,
         session: Entity<Session>,
         cover: Entity<Cover>,
+        portraits: Entity<Portraits>,
         devices: Entity<Devices>,
-        io: Io,
         cx: &mut Context<Self>,
     ) -> Self {
+        let io = Io::global(cx);
         let (sender, receiver) = watch::channel(Shown::Off);
         let worker = io.spawn(run(receiver));
         let _worker = cx.spawn(async move |_, _| {
@@ -217,6 +240,8 @@ impl Discord {
         cx.observe(&settings, |this, _, cx| this.publish(cx))
             .detach();
         cx.observe(&cover, |this, _, cx| this.publish(cx)).detach();
+        cx.observe(&portraits, |this, _, cx| this.publish(cx))
+            .detach();
         cx.observe(&devices, |this, _, cx| this.publish(cx))
             .detach();
 
@@ -225,6 +250,7 @@ impl Discord {
             settings,
             session,
             cover,
+            portraits,
             devices,
             sender,
             timing: Timing::default(),
@@ -237,6 +263,7 @@ impl Discord {
             upload_failed: None,
             wanted: None,
             asked: None,
+            portrait: None,
             lookup: None,
             _worker,
         }
@@ -251,6 +278,7 @@ impl Discord {
         self.upload_failed = None;
         self.wanted = None;
         self.asked = None;
+        self.portrait = None;
         self.lookup = None;
     }
 
@@ -285,6 +313,10 @@ impl Discord {
             }
             changed
         });
+        if let Some(artist) = self.portrait.take() {
+            self.portraits
+                .update(cx, |portraits, cx| portraits.want(&artist, cx));
+        }
         self.look_up(cx);
     }
 
@@ -354,6 +386,7 @@ impl Discord {
 
     fn shown(&mut self, cx: &App) -> Shown {
         self.wanted = None;
+        self.portrait = None;
         self.upload_expires_at = None;
         let settings = self.settings.read(cx);
         // nothing is read or built for a status that is turned off
@@ -397,16 +430,15 @@ impl Discord {
         }
 
         let provider = track.id.as_ref().and_then(|id| session.provider_for(id));
-        let named = provider.map(|provider| Source {
-            badge: settings
-                .discord_badge()
-                .then(|| music::credentials::kind(provider.slug())),
-            listening: listening(settings.discord_name(), track, provider.listening_to()),
-            name: provider.name(),
+        let named = provider.and_then(|provider| {
+            listening(settings.discord_name(), track, provider.listening_to())
         });
-        if settings.discord_without_details() {
+        let hidden = settings.discord_without_details();
+        let badge = self.badge(settings.discord_badge(), track, provider, hidden, cx);
+        if hidden {
             return Shown::On(Box::new(Presence {
-                source: named,
+                listening: named,
+                badge,
                 details: anonymous_details(),
                 state: None,
                 image: None,
@@ -414,6 +446,7 @@ impl Discord {
                 started_at: playing.then_some(since),
                 ends_at: None,
                 buttons: buttons(settings, session, None),
+                links: Links::default(),
             }));
         }
 
@@ -424,17 +457,72 @@ impl Discord {
             !track.id.as_ref().is_some_and(TrackId::is_local) || settings.artwork_for_local_files();
         let upload = !public_art && settings.discord_upload_covers();
         Shown::On(Box::new(Presence {
-            source: named,
+            listening: named,
+            badge,
             details: fit_text(&track.name).unwrap_or_else(anonymous_details),
             state: fit_text(&track.artists),
             image: self.artwork(track, public_art, lookup, upload, cx),
-            image_text: fit_text(&track.album),
+            image_text: settings
+                .discord_show_album()
+                .then(|| fit_text(&track.album))
+                .flatten(),
             started_at,
             ends_at: started_at
                 .filter(|_| duration > 0)
                 .map(|started_at| started_at.saturating_add(duration)),
             buttons: buttons(settings, session, provider.zip(track.provider_id())),
+            links: links(session, track),
         }))
+    }
+
+    /// The small picture `choice` asks for. The artist's picture is the first credited artist's,
+    /// shown only when the provider's art is public and Discord can fetch it. While it is being
+    /// asked for, when there is none, or when hidden details would give the artist away, the
+    /// provider's badge stands in. An artist not yet asked about is left in `portrait`.
+    fn badge(
+        &mut self,
+        choice: DiscordBadge,
+        track: &Track,
+        provider: Option<&dyn MusicProvider>,
+        hidden: bool,
+        cx: &App,
+    ) -> Option<Badge> {
+        let provider_badge = || {
+            provider.map(|provider| Badge {
+                image: provider.kind().to_owned(),
+                text: provider.name().to_owned(),
+            })
+        };
+        match choice {
+            DiscordBadge::Off => None,
+            DiscordBadge::Provider => provider_badge(),
+            DiscordBadge::Sonora => Some(Badge {
+                image: SONORA_KEY.to_owned(),
+                text: SONORA.to_owned(),
+            }),
+            DiscordBadge::Artist => {
+                let artist = (!hidden && provider.is_some_and(|provider| provider.public_art()))
+                    .then(|| first_artist(track))
+                    .flatten();
+                let Some((id, name)) = artist else {
+                    return provider_badge();
+                };
+                let picture = match self.portraits.read(cx).get(id) {
+                    Some(picture) => picture.filter(|url| shareable(url)).map(str::to_owned),
+                    None => {
+                        self.portrait = Some(id.clone());
+                        None
+                    }
+                };
+                match picture {
+                    Some(image) => Some(Badge {
+                        image,
+                        text: fit_text(name).unwrap_or_else(|| SONORA.to_owned()),
+                    }),
+                    None => provider_badge(),
+                }
+            }
+        }
     }
 
     /// Cover art for the track. The provider's own art is used only when it is public, since
@@ -457,14 +545,11 @@ impl Discord {
             .then(|| {
                 track
                     .album_id
-                    .as_deref()
+                    .as_ref()
                     .and_then(|album| self.cover.read(cx).large_for(album))
                     .map(str::to_owned)
-                    .or_else(|| track.cover.clone())
-                    .filter(|cover| {
-                        cover.starts_with("https://")
-                            && cover.encode_utf16().count() <= MAX_IMAGE_UTF16_UNITS
-                    })
+                    .or_else(|| track.cover.as_deref().map(str::to_owned))
+                    .filter(|cover| shareable(cover))
             })
             .flatten();
         if own.is_some() {
@@ -492,17 +577,21 @@ impl Discord {
     /// `Some(None)`. A missing source or failed upload returns `None` for artwork lookup.
     fn own_upload(&mut self, track: &Track, cx: &App) -> Option<Option<String>> {
         // a provider url or a local file, neither of which leaves the machine, only the picture
-        let source = track
+        let album_cover = track
             .album_id
-            .as_deref()
+            .as_ref()
             .and_then(|album| self.cover.read(cx).large_for(album))
-            .map(str::to_owned)
-            .or_else(|| track.cover.clone())
-            .filter(|source| {
-                ["https://", "http://", "file://"]
-                    .iter()
-                    .any(|scheme| source.starts_with(scheme))
-            })?;
+            .map(str::to_owned);
+        let own_cover = track.cover.as_deref().map(str::to_owned);
+        let source = match track.id.as_ref().is_some_and(TrackId::is_local) {
+            true => own_cover,
+            false => album_cover.or(own_cover),
+        }
+        .filter(|source| {
+            ["https://", "http://", "file://"]
+                .iter()
+                .any(|scheme| source.starts_with(scheme))
+        })?;
         let settings = self.settings.read(cx);
         let server = match settings.discord_cover_official() {
             true => String::new(),
@@ -511,9 +600,9 @@ impl Discord {
                 .filter(|server| !server.is_empty())?
                 .to_owned(),
         };
-        // an upload belongs to the server that took it, so another server uploads afresh
-        let album = track.album_id.as_deref().unwrap_or(&source);
-        let key = format!("{server}\n{album}");
+        // an upload belongs to the server that took it and the picture it came from, since
+        // tracks of one album may each carry their own art
+        let key = format!("{server}\n{source}");
         if let Some((url, at)) = self.uploaded.get(&key)
             && at.elapsed() < UPLOAD_FRESH
         {
@@ -689,15 +778,17 @@ fn activity(shown: &Shown) -> Option<activity::Activity<'_>> {
     let mut activity = activity::Activity::new()
         .activity_type(activity::ActivityType::Listening)
         .details(presence.details.as_str());
-    if let Some(listening) = presence
-        .source
-        .as_ref()
-        .and_then(|source| source.listening.as_deref())
-    {
+    if let Some(listening) = presence.listening.as_deref() {
         activity = activity.name(listening);
+    }
+    if let Some(url) = presence.links.track.as_deref() {
+        activity = activity.details_url(url);
     }
     if let Some(state) = presence.state.as_deref() {
         activity = activity.state(state);
+        if let Some(url) = presence.links.artist.as_deref() {
+            activity = activity.state_url(url);
+        }
     }
     if let Some(assets) = assets(presence) {
         activity = activity.assets(assets);
@@ -725,10 +816,7 @@ fn activity(shown: &Shown) -> Option<activity::Activity<'_>> {
 fn assets(presence: &Presence) -> Option<activity::Assets<'_>> {
     let image = presence.image.as_deref();
     let text = presence.image_text.as_deref();
-    let badge = presence
-        .source
-        .as_ref()
-        .and_then(|source| source.badge.map(|key| (key, source.name)));
+    let badge = presence.badge.as_ref();
     if image.is_none() && text.is_none() && badge.is_none() {
         return None;
     }
@@ -736,12 +824,17 @@ fn assets(presence: &Presence) -> Option<activity::Assets<'_>> {
     let mut assets = activity::Assets::new();
     if let Some(image) = image {
         assets = assets.large_image(image);
+        if let Some(url) = presence.links.album.as_deref() {
+            assets = assets.large_url(url);
+        }
     }
     if let Some(text) = text {
         assets = assets.large_text(text);
     }
-    if let Some((key, name)) = badge {
-        assets = assets.small_image(key).small_text(name);
+    if let Some(badge) = badge {
+        assets = assets
+            .small_image(badge.image.as_str())
+            .small_text(badge.text.as_str());
     }
     Some(assets)
 }
@@ -773,6 +866,52 @@ fn buttons(
         });
     }
     (!buttons.is_empty()).then_some(buttons)
+}
+
+/// The pages behind the status lines, for a song of a public streaming service. A song of the
+/// listener's own server or a file gets none, since its page means nothing to anyone else, and a
+/// link Discord would refuse is left out rather than losing the whole status.
+fn links(session: &Session, track: &Track) -> Links {
+    let Some(id) = track.provider_id() else {
+        return Links::default();
+    };
+    let Some(client) = session
+        .client_of(Shelf::Streaming)
+        .filter(|_| session.features_of(Shelf::Streaming).has::<PublicService>())
+    else {
+        return Links::default();
+    };
+    let page = |kind: MediaKind, id: &str| client.share_url(kind, id).filter(|url| linkable(url));
+    Links {
+        track: page(MediaKind::Track, id),
+        artist: first_artist(track)
+            .and_then(|(artist, _)| page(MediaKind::Artist, artist.as_str())),
+        album: track
+            .album_id
+            .as_ref()
+            .filter(|album| !album.is_empty())
+            .and_then(|album| page(MediaKind::Album, album.as_str())),
+    }
+}
+
+/// Whether Discord takes `url` as the link of a status line or picture.
+fn linkable(url: &str) -> bool {
+    url.starts_with("https://") && url.encode_utf16().count() <= MAX_LINK_UTF16_UNITS
+}
+
+/// The id and name of the track's first credited artist that has an artist page.
+fn first_artist(track: &Track) -> Option<(&ItemId, &str)> {
+    track
+        .artist_refs
+        .iter()
+        .filter(|artist| !artist.channel)
+        .find_map(|artist| Some((artist.id.as_ref()?, artist.name.as_str())))
+}
+
+/// Whether Discord can show the image at `url`: it fetches only https, and refuses a url past
+/// its length limit.
+fn shareable(url: &str) -> bool {
+    url.starts_with("https://") && url.encode_utf16().count() <= MAX_IMAGE_UTF16_UNITS
 }
 
 /// What the status calls itself for `name`, or `None` to leave Discord's own name, which is
@@ -846,8 +985,8 @@ mod tests {
     fn track(artists: &str, album_artist: &str) -> Track {
         Track {
             name: "Blue Monday".to_owned(),
-            artists: artists.to_owned(),
-            album_artist: album_artist.to_owned(),
+            artists: artists.into(),
+            album_artist: album_artist.into(),
             ..Default::default()
         }
     }

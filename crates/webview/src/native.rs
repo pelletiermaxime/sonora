@@ -20,7 +20,7 @@ pub(crate) fn window_size(target: &Target, available: Option<(i32, i32)>) -> (i3
     else {
         return (WIDTH, HEIGHT);
     };
-    if target.scripted() || !target.proof.is_empty() {
+    if target.script.is_some() || !target.proof.is_empty() {
         return (WIDTH, HEIGHT);
     }
     (

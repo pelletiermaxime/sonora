@@ -19,7 +19,7 @@ use image::{
     imageops,
 };
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::panic::Location;
 use std::path::Path;
@@ -29,6 +29,9 @@ use std::time::{Duration, Instant};
 const FILE_PREFIX: &str = "file://";
 
 const FALLBACK_ICON: &str = "icons/music.svg";
+/// How much of a veiled cover its glyph spans, and the least it may be.
+const VEIL_GLYPH_RATIO: f32 = 0.34;
+const VEIL_GLYPH_MIN: Pixels = px(12.);
 pub(crate) const ROUNDED: Pixels = px(4.);
 /// What the cache trims back to at the least. The budget grows to one screenful of the
 /// largest window a cover was drawn in, plus the `PREFETCH_REACH` laid out past both of its
@@ -97,7 +100,7 @@ thread_local! {
 }
 
 type Job = Box<dyn FnOnce() + Send>;
-type Settled = Box<dyn FnOnce(bool)>;
+type Settled = Box<dyn FnOnce(&[bool])>;
 
 #[derive(Clone, Hash)]
 struct ArtworkSource {
@@ -402,7 +405,8 @@ fn scaled(
     }
 }
 
-fn bgra(image: &mut RgbaImage) {
+/// Swaps a decoded image from RGBA to the BGRA the renderer draws from.
+pub(crate) fn bgra(image: &mut RgbaImage) {
     for pixel in image.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
@@ -418,6 +422,41 @@ struct Cached {
 struct Soft {
     image: Arc<RenderImage>,
     used: Instant,
+}
+
+/// The covers a decoder thread is softening, each under the number of the job that brings it,
+/// so each is softened once and a job a `clear` gave up on never settles a later one.
+#[derive(Default)]
+struct Softening {
+    jobs: HashMap<ArtworkKey, u64>,
+    /// The number the last job started under, which a clear never takes back.
+    last: u64,
+}
+
+impl Softening {
+    /// Starts a job for `key` and returns its number, or `None` while one is already under way.
+    fn start(&mut self, key: &ArtworkKey) -> Option<u64> {
+        if self.jobs.contains_key(key) {
+            return None;
+        }
+        self.last += 1;
+        self.jobs.insert(key.clone(), self.last);
+        Some(self.last)
+    }
+
+    /// Whether `job` is the one `key` still waits for, which it then stops waiting for.
+    fn finish(&mut self, key: &ArtworkKey, job: u64) -> bool {
+        let current = self.jobs.get(key) == Some(&job);
+        if current {
+            self.jobs.remove(key);
+        }
+        current
+    }
+
+    /// Gives up on every job under way, whatever they bring.
+    fn clear(&mut self) {
+        self.jobs.clear();
+    }
 }
 
 /// The decoded covers, with the edges each cover is held at listed apart, so a lookup by
@@ -535,8 +574,7 @@ struct ArtworkCache {
     condemned_at: Option<Instant>,
     pending: HashMap<ArtworkKey, Instant>,
     soft: HashMap<ArtworkKey, Soft>,
-    /// The covers a decoder thread is softening, so each is softened once.
-    softening: HashSet<ArtworkKey>,
+    softening: Softening,
     /// The palette of every cover decoded this run, kept apart from the frames
     /// so an eviction never costs a button its colour.
     tints: HashMap<Resource, CoverPalette>,
@@ -563,7 +601,7 @@ impl ArtworkCache {
             condemned_at: None,
             pending: HashMap::new(),
             soft: HashMap::new(),
-            softening: HashSet::new(),
+            softening: Softening::default(),
             tints: HashMap::new(),
             screen: 0,
             flushing: false,
@@ -778,15 +816,13 @@ impl ArtworkCache {
             return Some(image);
         }
         let key = (resource.clone(), edge);
-        if !self.softening.insert(key.clone()) {
-            return None;
-        }
+        let job = self.softening.start(&key)?;
         let sharp = image.clone();
         let softening = on_decoder(move || blurred(&image));
         let this = self.this.clone();
         cx.spawn(async move |cx| {
             let softened = softening.await.flatten().unwrap_or(sharp);
-            this.update(cx, |this, cx| this.softened(key, softened, cx))
+            this.update(cx, |this, cx| this.softened(key, job, softened, cx))
                 .ok();
         })
         .detach();
@@ -794,9 +830,9 @@ impl ArtworkCache {
     }
 
     /// Stores the softened copy, or the sharp cover when the blur failed, and redraws if the
-    /// cache still expects it.
-    fn softened(&mut self, key: ArtworkKey, image: Arc<RenderImage>, cx: &mut App) {
-        if !self.softening.remove(&key) {
+    /// cache still expects it from this `job`.
+    fn softened(&mut self, key: ArtworkKey, job: u64, image: Arc<RenderImage>, cx: &mut App) {
+        if !self.softening.finish(&key, job) {
             return;
         }
         advance_epoch();
@@ -1183,9 +1219,9 @@ impl Prefetch {
         }
     }
 
-    /// Tells `settled` once the rows are laid out whether every cover they asked for was
-    /// ready, as [`prefetch`] answers it.
-    pub fn on_settled(mut self, settled: impl FnOnce(bool) + 'static) -> Self {
+    /// Tells `settled` once the rows are laid out whether every cover each of them asked for
+    /// was ready, as [`prefetch`] answers it, in the order the rows were given.
+    pub fn on_settled(mut self, settled: impl FnOnce(&[bool]) + 'static) -> Self {
         self.settled = Some(Box::new(settled));
         self
     }
@@ -1210,12 +1246,13 @@ impl Element for Prefetch {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut ready = true;
-        for row in self.rows.drain(..) {
-            ready &= prefetch(row, window, cx);
-        }
+        let ready: Vec<bool> = self
+            .rows
+            .drain(..)
+            .map(|row| prefetch(row, window, cx))
+            .collect();
         if let Some(settled) = self.settled.take() {
-            settled(ready);
+            settled(&ready);
         }
         let style = Style {
             position: Position::Absolute,
@@ -1270,6 +1307,11 @@ impl Avatar {
 
     pub fn size(mut self, size: Pixels) -> Self {
         self.art = self.art.size(size);
+        self
+    }
+
+    pub fn fallback(mut self, icon: impl Into<SharedString>) -> Self {
+        self.art = self.art.fallback(icon);
         self
     }
 }
@@ -1347,7 +1389,13 @@ impl Artwork {
 
     /// The corner radius a cover takes when it is given none.
     pub fn rounding(cx: &App) -> Pixels {
-        cx.theme().radius.min(ROUNDED)
+        Self::rounding_for(cx.theme())
+    }
+
+    /// `rounding` under `theme`: the theme's radius, held down so a small cover never rounds
+    /// into a circle.
+    pub fn rounding_for(theme: &crate::Theme) -> Pixels {
+        theme.radius.min(ROUNDED)
     }
 
     pub fn corner_radius(mut self, radius: Pixels) -> Self {
@@ -1431,7 +1479,7 @@ impl RenderOnce for Artwork {
         let theme = *cx.theme();
         let muted = theme.muted_foreground;
         let glyph = match accent {
-            true => legible(theme.tint.unwrap_or(theme.primary), theme.background),
+            true => legible(theme.primary, theme.background),
             false => muted.opacity(0.5),
         };
         let size = snapped(size, window);
@@ -1541,7 +1589,7 @@ impl RenderOnce for Artwork {
 fn refined<T: Styled + InteractiveElement>(mut element: T, mut caller: Interactivity) -> T {
     let mut style = std::mem::take(element.style());
     style.refine(&caller.base_style);
-    *caller.base_style = style;
+    caller.base_style = style;
     *element.interactivity() = caller;
     element
 }
@@ -1570,10 +1618,65 @@ fn blank(
         )
 }
 
+/// Lays `icon` over `cover`, a square `size` wide, under the theme's overlay veil rounded to
+/// `corner`. It marks a cover that alone would pass for something else, as a folder wearing
+/// the cover of a playlist inside it does.
+pub fn marked(
+    cover: impl IntoElement,
+    size: Pixels,
+    corner: Pixels,
+    icon: impl Into<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let glyph = px((size / px(1.) * VEIL_GLYPH_RATIO).round()).max(VEIL_GLYPH_MIN);
+
+    div()
+        .relative()
+        .flex_none()
+        .size(size)
+        .child(cover)
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(corner)
+                .bg(theme.overlay)
+                .child(
+                    svg()
+                        .path(icons::path(icon.into()))
+                        .size(glyph)
+                        .flex_none()
+                        .text_color(theme.overlay_foreground),
+                ),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::{Delay, Rgba, codecs::gif::GifEncoder};
+
+    /// A blur the cache gave up on in a clear, landing after a new one for the same cover
+    /// started, neither stores its copy nor takes the new job's place.
+    #[test]
+    fn a_blur_given_up_in_a_clear_leaves_the_next_one_alone() {
+        let key: ArtworkKey = (Resource::Path(Arc::from(Path::new("/cover.png"))), 64);
+        let mut softening = Softening::default();
+        let given_up = softening.start(&key).unwrap();
+        assert_eq!(softening.start(&key), None);
+
+        softening.clear();
+        let current = softening.start(&key).unwrap();
+        assert!(!softening.finish(&key, given_up));
+        assert_eq!(softening.start(&key), None);
+        assert!(softening.finish(&key, current));
+        assert!(softening.start(&key).is_some());
+    }
 
     #[test]
     fn artwork_loader_targets_the_requested_edge() {

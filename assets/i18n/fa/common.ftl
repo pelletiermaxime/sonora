@@ -22,6 +22,8 @@ common-copy = کپی
 common-paste = جای‌گذاری
 common-show-all = نمایش همه
 common-show-less = نمایش کمتر
+common-open-named = باز کردن { $name }
+shelf-earlier = پیش‌تر
 common-local-files = فایل‌های محلی
 common-server-address = آدرس سرور
 common-api-key = کلید API
@@ -47,7 +49,6 @@ unit-bpm = { $value } BPM
 unit-kbps = { $value } کیلوبیت در ثانیه
 unit-gb = { $value } گیگابایت
 unit-mb = { $value } مگابایت
-unit-fps = { $value } فریم در ثانیه
 unit-px = { $value } پیکسل
 runtime-seconds = { $seconds }ث
 runtime-minutes = { $minutes }د { $seconds }ث
@@ -55,17 +56,21 @@ runtime-hours = { $hours }س { $minutes }د
 
 # navigation
 nav-history = اخیر
+nav-releases = انتشارهای تازه
 nav-home = خانه
+nav-new = انتخاب سردبیرها
 nav-search = جست‌وجو
 nav-library = کتابخانه شما
 sidebar-library = کتابخانه
 nav-settings = تنظیمات
+account-view = مشاهدهٔ حساب
 account-manage = مدیریت حساب‌ها
 account-label-numbered = { $label } ({ $number })
 nav-songs = آهنگ‌ها
 nav-albums = آلبوم‌ها
 nav-playlists = لیست‌های پخش
 nav-artists = هنرمندان
+nav-radio = رادیو
 nav-local = موسیقی محلی
 nav-back = بازگشت
 nav-forward = جلو
@@ -75,6 +80,23 @@ nav-sidebar-right = نمایش یا پنهان کردن متن ترانه و ص�
 nav-pinned = سنجاق‌شده
 nav-unpin = برداشتن سنجاق
 nav-pin-hint = برای سنجاق کردن اینجا رها کنید
+
+# customizing the bars
+panels-customize = سفارشی‌کردن پنل‌ها
+panels-title = سفارشی‌کردن پنل‌ها
+panels-offers = مواردی برای افزودن
+panels-remove = حذف { $name }
+panels-restore = بازنشانی
+panels-done = تمام شد
+panels-separator = جداکننده
+toolbar-menu = نوار ابزار
+toolbar-sidebar = نوار کناری
+toolbar-sidebar-right = متن ترانه و صف پخش
+panels-slot-title-start = نوار عنوان، ابتدا
+panels-slot-title-end = نوار عنوان، انتها
+panels-slot-sidebar = نوار کناری
+panels-slot-library = کتابخانهٔ نوار کناری
+panels-slot-player = نوار پخش
 library-liked-songs = علاقه‌مندی‌ها
 library-no-songs = هنوز آهنگی به علاقه‌مندی‌ها اضافه نشده است
 library-no-albums = هنوز آلبومی ذخیره نشده است
@@ -151,6 +173,9 @@ column-tracks = قطعه‌ها
 filter-history = پالایش تاریخچه گوش دادن
 history-empty = آهنگ‌هایی که پخش می‌کنید اینجا نمایش داده می‌شوند.
 history-not-loaded = تاریخچه گوش دادن بارگذاری نشد.
+filter-stations = پالایش ایستگاه‌های رادیویی
+stations-empty = ایستگاهی را با نشانی پخش آن اضافه کنید یا لیستی از ایستگاه‌ها وارد کنید.
+stations-not-loaded = ایستگاه‌های رادیویی بارگذاری نشدند.
 history-clear = پاک کردن تاریخچه
 history-clear-title = پاک کردن تاریخچه گوش دادن
 history-clear-confirm = همه پخش‌ها از این دستگاه حذف می‌شوند. این کار قابل بازگشت نیست.
@@ -187,6 +212,8 @@ kind-song = آهنگ
 kind-artist = هنرمند
 kind-album = آلبوم
 kind-playlist = لیست پخش
+kind-folder = پوشه
+kind-station = ایستگاه رادیویی
 
 # song languages
 language-ar = عربی
@@ -211,10 +238,30 @@ count-songs =
         [one] { $count } آهنگ
        *[other] { $count } آهنگ
     }
+count-releases =
+    { $count ->
+        [one] { $count } انتشار
+       *[other] { $count } انتشار
+    }
 count-tracks =
     { $count ->
         [one] { $count } قطعه
        *[other] { $count } قطعه
+    }
+count-stations =
+    { $count ->
+        [one] { $count } ایستگاه
+       *[other] { $count } ایستگاه
+    }
+count-playlists =
+    { $count ->
+        [one] { $count } لیست پخش
+       *[other] { $count } لیست پخش
+    }
+count-folders =
+    { $count ->
+        [one] { $count } پوشه
+       *[other] { $count } پوشه
     }
 
 # dates
@@ -248,3 +295,4 @@ nav-return-top = بازگشت به بالا
 
 # power
 wake-reason = موسیقی در حال پخش است
+autostart-reason = باز شدن Sonora هنگام ورود

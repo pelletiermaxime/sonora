@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::session::Session;
 use anyhow::{Context as _, Result};
@@ -8,7 +9,7 @@ use spotifyapis::proto::extended_metadata::CopyrightType;
 use spotifyapis::proto::{collection::CollectionItem, extended_metadata::ExtensionKind};
 
 use crate::{collection, wire};
-use music::{Album, AlbumDetail, ReleaseType};
+use music::{Album, AlbumDetail, ItemId, ReleaseType};
 
 pub(super) const ALBUM_PREFIX: &str = "spotify:album:";
 const TRACK_PREFIX: &str = "spotify:track:";
@@ -43,12 +44,16 @@ pub(super) async fn album(session: &Session, album_id: &str) -> Result<AlbumDeta
     .await?;
     let mut tracks = collection::ordered_tracks(session, &uris, collection::TRACK_DETAILS).await?;
     album.date_tracks(&mut tracks);
+    let name: Arc<str> = album.name.as_str().into();
+    let artists: Arc<str> = album.artists.as_str().into();
+    let id: Arc<str> = album.id.as_str().into();
+    let cover = album.cover.as_deref().map(Arc::<str>::from);
     for track in &mut tracks {
-        track.album.clone_from(&album.name);
-        track.album_artist.clone_from(&album.artists);
-        track.album_id = Some(album.id.clone());
-        if album.cover.is_some() {
-            track.cover.clone_from(&album.cover);
+        track.album = name.clone();
+        track.album_artist = artists.clone();
+        track.album_id = Some(ItemId::provider(id.clone()));
+        if cover.is_some() {
+            track.cover.clone_from(&cover);
         }
     }
     let mut detail = AlbumDetail {
@@ -104,7 +109,7 @@ pub(super) fn album_from(uri: &str, album: &AlbumMessage) -> Album {
     let (artists, artist_refs) = collection::artists_from(&album.artist);
 
     Album {
-        id: uri.strip_prefix(ALBUM_PREFIX).unwrap_or(uri).to_owned(),
+        id: ItemId::provider(uri.strip_prefix(ALBUM_PREFIX).unwrap_or(uri)),
         name: non_empty(album.name.as_deref())
             .unwrap_or(UNKNOWN)
             .to_owned(),

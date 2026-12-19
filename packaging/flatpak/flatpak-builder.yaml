@@ -48,8 +48,6 @@ modules:
       env:
         CARGO_HOME: /run/build/sonora/cargo
         CARGO_NET_OFFLINE: 'true'
-        # .cargo/config.toml links x86_64 with mold, which the SDK does not ship.
-        RUSTFLAGS: ''
     sources:
       # The toolchain rust-toolchain.toml pins, since Flathub's rust-stable extension lags behind
       # it. It is unpacked into the build directory and never reaches /app.
@@ -109,8 +107,4 @@ modules:
       - sed -e "s/@VERSION@/$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)/" -e "s/@DATE@/$(date -I)/" packaging/flatpak/io.github.nolight132.sonora.metainfo.xml > /app/share/metainfo/io.github.nolight132.sonora.metainfo.xml
 
       # Install licenses
-      - install -Dm644 COPYING /app/share/licenses/io.github.nolight132.sonora/LICENSE
-      - install -Dm644 docs/THIRD-PARTY.md /app/share/licenses/io.github.nolight132.sonora/THIRD-PARTY.md
-      - install -Dm644 assets/fonts/LICENSE.txt /app/share/licenses/io.github.nolight132.sonora/LICENSE.Inter
-      - install -Dm644 assets/icons/LICENSE /app/share/licenses/io.github.nolight132.sonora/icons/LICENSE
-      - for licence in assets/icons/*/LICENSE; do install -Dm644 "$licence" "/app/share/licenses/io.github.nolight132.sonora/icons/LICENSE.$(basename "$(dirname "$licence")")"; done
+      - bash scripts/install-licenses.sh /app/share/licenses/io.github.nolight132.sonora

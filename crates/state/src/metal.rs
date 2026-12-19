@@ -585,8 +585,9 @@ impl MetalDiscovery {
             proof: vec![BROWSER_DONE.into()],
             title: i18n::lookup("metal-discover-browser-title", None).to_string(),
             agent: None,
-            interactive: true,
-            hidden: true,
+            style: None,
+            shown: false,
+            sign_in: false,
             script: Some(format!(
                 "window.__sonora_metal_feed = {config};\n{}",
                 include_str!("metal-releases-browser.js")
@@ -886,7 +887,7 @@ impl MetalDiscovery {
             .playback
             .clone()
             .update(cx, |playback, cx| {
-                playback.play_origin(Origin::album(&album.id).named(album.name), cx);
+                playback.play_origin(Origin::album(album.id).named(album.name), cx);
             });
         self.dismiss_album(cx);
     }
@@ -944,8 +945,9 @@ impl MetalDiscovery {
                             title: i18n::lookup("metal-reader-title", None).to_string(),
                             agent: None,
                             script: None,
-                            interactive: true,
-                            hidden: false,
+                            style: None,
+                            shown: true,
+                            sign_in: false,
                         },
                         available,
                     ),
@@ -1287,8 +1289,9 @@ impl MetalArtist {
                     .map_or(0, |budget| budget.additional),
                 include_str!("metal-browser.js"),
             )),
-            interactive: true,
-            hidden: true,
+            style: None,
+            shown: false,
+            sign_in: false,
         };
         match webview::Page::open(target) {
             Ok(page) => {

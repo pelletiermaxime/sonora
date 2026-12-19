@@ -127,8 +127,9 @@ impl PoToken {
             title: String::new(),
             agent: None,
             script: Some(include_str!("potoken.js").to_string()),
-            interactive: false,
-            hidden: false,
+            style: None,
+            shown: false,
+            sign_in: false,
         };
         match webview::Page::open(target) {
             Ok(page) => {

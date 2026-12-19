@@ -25,6 +25,8 @@ player-mute = بی‌صدا
 player-unmute = لغو بی‌صدا
 player-previous = آهنگ قبلی
 player-next = آهنگ بعدی
+player-previous-station = ایستگاه قبلی
+player-next-station = ایستگاه بعدی
 player-fullscreen = در حال پخش
 player-fullscreen-leave = خروج از صفحه در حال پخش
 player-time-left = -{ $time }
@@ -67,10 +69,13 @@ devices-session-join = پیوستن به جلسه…
 devices-session-join-title = پیوستن به جلسه
 devices-session-join-detail = کدی را که دوستتان برای شما فرستاده است، وارد کنید
 devices-session-join-confirm = پیوستن
+player-session-looking = در حال جست‌وجوی { $name } در سرویس شما
+player-session-held = در انتظار تا جلسه از { $name } بگذرد
 devices-session-code = کد جلسه
 devices-session-code-menu = نمایش کد جلسه
 devices-session-code-title = کد جلسه شما
 devices-session-code-detail = هر کسی که در { $provider } وارد شده باشد، می‌تواند با این کد بپیوندد
+devices-session-code-detail-any = هر کسی می‌تواند با این کد بپیوندد، در هر سرویسی که گوش می‌دهد
 devices-session-code-close = تمام شد
 devices-session-copy = کپی کد
 devices-session-leave = ترک جلسه
@@ -86,10 +91,83 @@ fullscreen-panels = نماهای در حال پخش
 
 # play button
 play-pause = مکث
+play-stop = توقف
 play-resume = ادامه پخش
 signal-path-codec-alac = ALAC
 signal-path-codec-pcm = PCM
 signal-path-codec-other = کدک دیگر
+
+# comments
+comments-title = نظرها
+comments-nothing = چیزی پخش کنید تا نظر شنوندگان دربارهٔ آن را بخوانید
+comments-unsupported = سرویس این آهنگ از نظرها پشتیبانی نمی‌کند
+comments-failed = نظرها بارگذاری نشد
+comments-empty = هنوز کسی برای این آهنگ نظر نداده است
+comments-closed = نظرها برای این آهنگ بسته است
+comments-loading = در حال بارگذاری نظرهای بیشتر…
+comments-row = ⁨{ $name }⁩: ⁨{ $text }⁩
+comments-row-at = ⁨{ $name }⁩ در { $time }: ⁨{ $text }⁩
+comments-play-from = پخش از { $time }
+comments-reply = پاسخ
+comments-delete = حذف
+comments-artist = هنرمند
+comments-liked-by = پسندیده‌شده توسط { $name }
+comments-replies = { $count ->
+    [one] { $count } پاسخ
+   *[other] { $count } پاسخ
+}
+comments-replies-hide = پنهان کردن پاسخ‌ها
+comments-replies-more = پاسخ‌های بیشتر
+comments-read-more = بیشتر بخوانید
+comments-loading-replies = در حال بارگذاری پاسخ‌ها…
+comments-like = پسندیدن
+comments-unlike = حذف پسند
+comments-likes = { $count ->
+    [one] { $count } پسند
+   *[other] { $count } پسند
+}
+comments-count = { $count ->
+    [one] { $count } نظر
+   *[other] { $count } نظر
+}
+comments-reposts = { $count ->
+    [one] { $count } بازنشر
+   *[other] { $count } بازنشر
+}
+comments-repost = بازنشر
+comments-unrepost = حذف بازنشر
+comments-count-thousands = { $value } هزار
+comments-count-millions = { $value } میلیون
+comments-write-hint = نظری بنویسید
+comments-reply-hint = پاسخی بنویسید
+comments-replying = در حال پاسخ به { $name }
+comments-reply-cancel = لغو پاسخ
+comments-send = ارسال
+comments-post-failed = نظر ارسال نشد
+comments-age-minutes = { $count ->
+    [one] یک دقیقه پیش
+   *[other] { $count } دقیقه پیش
+}
+comments-age-hours = { $count ->
+    [one] یک ساعت پیش
+   *[other] { $count } ساعت پیش
+}
+comments-age-days = { $count ->
+    [one] یک روز پیش
+   *[other] { $count } روز پیش
+}
+comments-age-weeks = { $count ->
+    [one] یک هفته پیش
+   *[other] { $count } هفته پیش
+}
+comments-age-months = { $count ->
+    [one] یک ماه پیش
+   *[other] { $count } ماه پیش
+}
+comments-age-years = { $count ->
+    [one] یک سال پیش
+   *[other] { $count } سال پیش
+}
 
 # lyrics
 lyrics-title = متن ترانه
@@ -103,4 +181,11 @@ lyrics-copy = کپی کردن متن آهنگ
 lyrics-source = متن ترانه از { $source }
 lyrics-source-local = متن ترانه از فایل محلی
 lyrics-writers = نوشته‌شده توسط { $writers }
+lyrics-submitter = فرستاده‌شده توسط { $name }
 lyrics-instrumental-break = بخش بی‌کلام
+likers-one = پسندیده‌شده توسط { $first }
+likers-two = پسندیده‌شده توسط { $first } و { $second }
+likers-more = پسندیده‌شده توسط { $first }، { $second } و { $others ->
+    [one] یک نفر دیگر که دنبال می‌کنید
+   *[other] { $others } نفر دیگر که دنبال می‌کنید
+}

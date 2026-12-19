@@ -1,14 +1,16 @@
 use std::time::Duration;
 
 use music::{
-    Album, AlbumDetail, Artist, ArtistProfile, ArtistRef, Playlist, PlaylistDetail, ReleaseType,
-    Track, TrackId, UserProfile,
+    Album, AlbumDetail, Artist, ArtistProfile, ArtistRef, ItemId, Playlist, PlaylistDetail,
+    ReleaseType, Track, TrackId, UserProfile,
 };
 
 /// The longer edge of a large cover, wide enough for the fullscreen player on a 2x display.
 const COVER_LARGE: u32 = 1200;
 
-pub fn track(source: ytmusic::Track, index: u32) -> Track {
+/// A song as YouTube Music lists it. Only an album listing knows the song's place, so the track
+/// and disc numbers stay unknown here and [`album_detail`] sets them.
+pub fn track(source: ytmusic::Track) -> Track {
     let artists = source
         .artists
         .iter()
@@ -20,7 +22,7 @@ pub fn track(source: ytmusic::Track, index: u32) -> Track {
         .into_iter()
         .map(|artist| ArtistRef {
             name: artist.name,
-            id: artist.id,
+            id: artist.id.map(ItemId::provider),
             channel: artist.channel,
         })
         .collect();
@@ -28,29 +30,25 @@ pub fn track(source: ytmusic::Track, index: u32) -> Track {
         id: source.video_id.map(TrackId::Provider),
         name: source.title,
         playable: source.available,
-        artists,
+        artists: artists.into(),
         artist_refs,
         album: source
             .album
             .as_ref()
-            .map(|album| album.name.clone())
-            .unwrap_or_default(),
+            .map(|album| album.name.as_str())
+            .unwrap_or_default()
+            .into(),
         // YouTube Music names a song's own artists only
-        album_artist: String::new(),
-        album_id: source.album.and_then(|album| album.id),
-        cover: cover(&source.thumbnails),
+        album_artist: Default::default(),
+        album_id: source
+            .album
+            .and_then(|album| album.id)
+            .map(ItemId::provider),
+        cover: cover(&source.thumbnails).map(Into::into),
         duration: source.duration.unwrap_or(Duration::ZERO),
         added_at: None,
-        added_by: None,
-        playcount: None,
         popularity: 0,
         explicit: source.explicit,
-        track_number: index + 1,
-        disc_number: 1,
-        isrc: None,
-        tags: Vec::new(),
-        languages: Vec::new(),
-        credits: Vec::new(),
         ..Track::default()
     }
 }
@@ -63,7 +61,7 @@ pub fn album(source: ytmusic::Album) -> Album {
         .collect::<Vec<_>>()
         .join(", ");
     Album {
-        id: source.browse_id,
+        id: ItemId::provider(source.browse_id),
         name: source.title,
         artists,
         artist_refs: source
@@ -71,7 +69,7 @@ pub fn album(source: ytmusic::Album) -> Album {
             .into_iter()
             .map(|artist| ArtistRef {
                 name: artist.name,
-                id: artist.id,
+                id: artist.id.map(ItemId::provider),
                 channel: artist.channel,
             })
             .collect(),
@@ -96,7 +94,9 @@ pub fn album_detail(source: ytmusic::AlbumDetail) -> AlbumDetail {
         .enumerate()
         .map(|(index, item)| Track {
             release_date,
-            ..track(item, index as u32)
+            track_number: index as u32 + 1,
+            disc_number: 1,
+            ..track(item)
         })
         .collect();
     AlbumDetail {
@@ -109,7 +109,7 @@ pub fn album_detail(source: ytmusic::AlbumDetail) -> AlbumDetail {
 pub fn playlist(source: ytmusic::Playlist, owned: bool, public: bool) -> Playlist {
     Playlist {
         revision: None,
-        id: source.id,
+        id: ItemId::provider(source.id),
         name: source.title,
         owner: source.author.unwrap_or_default(),
         owner_id: String::new(),
@@ -118,6 +118,7 @@ pub fn playlist(source: ytmusic::Playlist, owned: bool, public: bool) -> Playlis
         blend: false,
         public: source.public.unwrap_or(public),
         cover: cover(&source.thumbnails),
+        cover_origin: music::CoverOrigin::Unknown,
         track_count: source.track_count.unwrap_or(0),
         modified_at: None,
         read_only: false,
@@ -127,12 +128,7 @@ pub fn playlist(source: ytmusic::Playlist, owned: bool, public: bool) -> Playlis
 pub fn playlist_detail(source: ytmusic::PlaylistDetail) -> PlaylistDetail {
     let owned = source.playlist.owned;
     let public = source.public;
-    let tracks = source
-        .tracks
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| track(item, index as u32))
-        .collect();
+    let tracks = source.tracks.into_iter().map(track).collect();
     PlaylistDetail {
         playlist: playlist(source.playlist, owned, public),
         tracks,
@@ -141,22 +137,12 @@ pub fn playlist_detail(source: ytmusic::PlaylistDetail) -> PlaylistDetail {
 }
 
 pub fn playlist_page(source: ytmusic::PlaylistPage) -> (Vec<Track>, Option<String>) {
-    let tracks = source
-        .tracks
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| track(item, index as u32))
-        .collect();
+    let tracks = source.tracks.into_iter().map(track).collect();
     (tracks, source.continuation)
 }
 
 pub fn artist(source: ytmusic::Artist) -> Artist {
-    let top_tracks = source
-        .top_tracks
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| track(item, index as u32))
-        .collect();
+    let top_tracks = source.top_tracks.into_iter().map(track).collect();
     let albums = source
         .albums
         .into_iter()
@@ -219,9 +205,9 @@ pub fn cover_large(thumbnails: &[ytmusic::Thumbnail]) -> Option<String> {
         .map(|thumb| resized(&thumb.url, COVER_LARGE))
 }
 
-/// Shrinks matching width and height options or a longest-side option on a Google cover URL,
-/// leaving room for a wide picture unless the URL crops it square. Returns `None` if no smaller
-/// size covers `edge`.
+/// Shrinks matching width and height options or a longest-side option on a Google cover URL.
+/// Without `-c` the server fits the picture inside that square rather than cropping it, so the
+/// side leaves room for a wide one. Returns `None` if no smaller size covers `edge`.
 pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
     let (base, options) = url.rsplit_once('=')?;
     let host = base.strip_prefix("https://")?.split('/').next()?;
@@ -236,15 +222,14 @@ pub fn thumbnail_at(url: &str, edge: u32) -> Option<String> {
             .split('-')
             .find_map(|option| option.strip_prefix(prefix)?.parse::<u32>().ok())
     };
-    let side = match (size('w'), size('h'), size('s')) {
-        (Some(width), Some(height), None) if width == height => {
-            music::cover::thumbnail_side(edge, width)?
-        }
-        (None, None, Some(longer)) => match options.split('-').any(|option| option == "c") {
-            true => music::cover::thumbnail_side(edge, longer)?,
-            false => music::cover::fitted_thumbnail_side(edge, longer)?,
-        },
+    let current = match (size('w'), size('h'), size('s')) {
+        (Some(width), Some(height), None) if width == height => width,
+        (None, None, Some(longer)) => longer,
         _ => return None,
+    };
+    let side = match options.split('-').any(|option| option == "c") {
+        true => music::cover::thumbnail_side(edge, current)?,
+        false => music::cover::fitted_thumbnail_side(edge, current)?,
     };
     let options = options
         .split('-')
@@ -306,4 +291,28 @@ fn resized(url: &str, edge: u32) -> String {
         .collect::<Vec<_>>()
         .join("-");
     format!("{base}={options}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A square size the server fits a picture into leaves room for a wide one, as a longest
+    /// side does, while one it crops to asks for the edge alone.
+    #[test]
+    fn a_square_size_without_a_crop_leaves_room_for_a_wide_picture() {
+        let at = |options: &str| {
+            thumbnail_at(
+                &format!("https://lh3.googleusercontent.com/cover={options}"),
+                64,
+            )
+        };
+        let shrunk =
+            |options: &str| Some(format!("https://lh3.googleusercontent.com/cover={options}"));
+        assert_eq!(at("w544-h544-l90-rj"), shrunk("w128-h128-l90-rj"));
+        assert_eq!(at("w544-h544-c-l90-rj"), shrunk("w64-h64-c-l90-rj"));
+        assert_eq!(at("s544"), shrunk("s128"));
+        assert_eq!(at("s544-c"), shrunk("s64-c"));
+        assert_eq!(at("w544-h306-l90-rj"), None);
+    }
 }

@@ -11,6 +11,10 @@ toast-local-delete-failed = برخی از فایل‌های آهنگ حذف نش
 toast-playlist-added = لیست پخش به کتابخانه شما اضافه شد
 toast-playlist-removed = لیست پخش از کتابخانه شما حذف شد
 toast-playlist-visibility = وضعیت نمایش لیست پخش تغییر کرد
+toast-folder-created = پوشه ساخته شد
+toast-folder-renamed = نام پوشه تغییر کرد
+toast-folder-deleted = پوشه حذف شد
+toast-folder-left = از پوشه خارج شد
 toast-track-added = به { $name } اضافه شد
 toast-track-removed = از { $name } حذف شد
 toast-track-moved = به { $name } منتقل شد
@@ -29,6 +33,7 @@ toast-playlist-import-empty = هیچ‌کدام از آهنگ‌های { $name }
 toast-playlist-folder-unscanned = { $name } یکی از پوشه‌های موسیقی شما نیست
 toast-playlist-exported = لیست پخش صادر شد
 toast-file-dialog-failed = پنجره انتخاب فایل باز نشد
+toast-background-image-failed = این تصویر به‌عنوان پس‌زمینه نمایش داده نشد
 toast-queued-track = { $name } به صف پخش اضافه شد
 toast-next-track = { $name } بعدی پخش می‌شود
 toast-last-track = { $name } در آخر پخش می‌شود
@@ -64,6 +69,10 @@ toast-queue-removed-tracks = { $count ->
 }
 toast-sleep-ended = تایمر خواب به پایان رسید
 toast-radio-failed = رادیو برای { $name } شروع نشد
+toast-reposted = برای دنبال‌کنندگان شما بازنشر شد
+toast-repost-removed = بازنشر حذف شد
+toast-repost-failed = تغییر بازنشر ممکن نشد
+toast-comment-delete-failed = نظر حذف نشد
 toast-similar-failed = آهنگ مشابه { $name } پیدا نشد
 toast-open-failed = { $name } باز نشد
 toast-open-unsupported = { $name } فایل صوتی‌ای نیست که Sonora بتواند پخش کند
@@ -79,10 +88,14 @@ toast-soloist-refused = Soloist دیگر نمی‌تواند وارد شود
 toast-soloist-ready = Spotify حالا از طریق Soloist پخش می‌شود
 toast-soloist-remove-failed = Soloist حذف نشد
 toast-sign-in-to-play = { $name } فقط برای کاربر واردشده پخش می‌شود
+toast-plan-refused = { $name } فقط با طرح پولی موسیقی پخش می‌کند
+toast-plan-upgrade = مشاهدهٔ طرح‌ها
 toast-restore-failed = { $name } نتوانست دوباره وارد شود، پس Sonora بدون آن ادامه داد
 toast-session-invalidated = جلسه { $name } شما باطل شد
 toast-sign-in = ورود
 toast-track-unplayable = { $name } قابل پخش نیست
+toast-track-unavailable = { $name } برای پخش در دسترس نیست
+toast-nothing-available = هیچ‌کدام از این آهنگ‌ها برای پخش در دسترس نیستند
 toast-playback-stopped = پخش متوقف شد، چون چند آهنگ پشت سر هم پخش نشدند
 toast-track-timed-out = { $name } به‌موقع پاسخ نداد. اتصال خود را بررسی کنید
 toast-playback-timed-out = پس از اینکه چند آهنگ پشت سر هم پخش نشدند، پخش متوقف شد. آخرین آهنگ به‌موقع پخش نشد، پس اتصال خود را بررسی کنید
@@ -144,8 +157,14 @@ toast-jam-ended = Jam به پایان رسید
 toast-jam-left = شما Jam را ترک کردید
 toast-jam-leave-failed = Jam پایان یا ترک آن ممکن نشد.
 toast-session-needs-provider = برای شروع Session، وارد یک سرویس پخش شوید.
+toast-session-join-needs-provider = برای پیوستن به Session، وارد یک سرویس پخش شوید.
 toast-session-not-found = هیچ Sessionای با این کد وجود ندارد.
 toast-session-provider = این Session از { $name } پخش می‌شود. برای پیوستن به آن وارد { $name } شوید.
+toast-session-not-here = { $name } در این سرویس نیست. پخش اینجا متوقف می‌شود تا Session به آهنگ بعدی برود.
+toast-session-lookup-failed = جست‌وجوی { $name } در این سرویس ممکن نشد. پخش اینجا متوقف می‌شود تا Session به آهنگ بعدی برود.
+toast-session-clean-only = فقط نسخهٔ پاک { $name } در این سرویس هست، پس همان اینجا پخش می‌شود.
+toast-session-track-failed = { $name } اینجا پخش نمی‌شود. Session روی آن می‌ماند و پخش با آهنگ بعدی ادامه پیدا می‌کند.
+toast-session-unsupported = اعضای این Session در سرویس‌های مختلف گوش می‌دهند. برای پیوستن به آن، Sonora را به‌روزرسانی کنید.
 toast-session-full = این Session پر است.
 toast-session-rate-limited = کدهای اشتباه زیاد بود. چند دقیقه دیگر دوباره تلاش کنید.
 toast-session-too-many = شبکه شما همین حالا به‌اندازه مجاز Session دارد. برای شروع یکی دیگر، یکی را پایان دهید.
@@ -159,6 +178,8 @@ toast-sessions-server-saved = سرور Sessions ذخیره شد
 toast-sessions-server-empty = ابتدا نشانی سرور خود را بنویسید
 toast-sessions-server-malformed = این نشانی به‌عنوان نشانی سرور خوانده نمی‌شود
 toast-sessions-server-silent = در این نشانی هیچ سرور Sonora Sessions پاسخ نمی‌دهد، پس ذخیره نشد
+toast-cover-server-saved = سرور کاور ذخیره شد
+toast-cover-server-empty = ابتدا نشانی سرور کاور خود را بنویسید
 
 # trouble
 trouble-offline = بدون اتصال
@@ -188,9 +209,12 @@ toast-downloads-cancelled =
         [one] دانلود { $count } قطعه لغو شد
        *[other] دانلود { $count } قطعه لغو شد
     }
-toast-settings-broken = برای ذخیره تغییرات، خط { $name } از settings.json را اصلاح کنید
+toast-settings-broken = برای ذخیره تغییرات، خط { $name } از settings.toml را اصلاح کنید
+toast-settings-unmoved = { $name } را اصلاح کنید و Sonora را دوباره راه‌اندازی کنید تا تنظیمات شما حفظ شود
 toast-tray-unavailable = سینی سیستمی برای قرار دادن آیکن وجود ندارد
+toast-autostart-failed = تغییر باز شدن Sonora هنگام ورود ممکن نشد
 toast-link-copied = پیوند کپی شد
+toast-share-failed = سرور نتوانست پیوند اشتراک بسازد
 toast-lyrics-copied = متن آهنگ کپی شد
 toast-link-sign-in = برای باز کردن این پیوند وارد { $name } شوید
 toast-keybind-taken = { $name } دیگر آن میانبر را ندارد
@@ -200,7 +224,7 @@ toast-theme-install-failed = نمی‌توان { $name } را نصب کرد
 toast-theme-delete-failed = نمی‌توان { $name } را حذف کرد
 toast-code-copied = کد کپی شد
 toast-settings-save-failed = تنظیمات ذخیره نشد
-toast-settings-overwritten = settings.json روی دیسک تغییر کرد، پس آخرین تغییر شما ذخیره نشد
+toast-settings-overwritten = settings.toml روی دیسک تغییر کرد، پس آخرین تغییر شما ذخیره نشد
 toast-widevine-download-failed = Widevine دانلود نشد
 toast-widevine-install-failed = Widevine نصب نشد
 toast-widevine-remove-failed = Widevine حذف نشد
@@ -216,6 +240,16 @@ toast-scan-issues = { $count ->
     }
 toast-folder-removed = { $name } حذف شد
 toast-folder-missing = { $name } دیگر روی دیسک نیست
+toast-station-not-saved = ایستگاه رادیویی ذخیره نشد
+toast-station-not-removed = ایستگاه رادیویی حذف نشد
+toast-stations-imported = { $count ->
+    [one] { $count } ایستگاه رادیویی وارد شد
+   *[other] { $count } ایستگاه رادیویی وارد شد
+}
+toast-stations-none-found = در این فایل ایستگاه رادیویی‌ای پیدا نشد
+toast-stations-not-imported = ایستگاه‌های رادیویی وارد نشدند
+toast-stations-exported = از ایستگاه‌های رادیویی خروجی گرفته شد
+toast-stations-not-exported = از ایستگاه‌های رادیویی خروجی گرفته نشد
 toast-history-removed =
     { $count ->
         [one] از تاریخچه حذف شد

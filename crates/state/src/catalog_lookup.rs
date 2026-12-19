@@ -161,9 +161,9 @@ impl CatalogLookup {
         let opened = match candidate {
             CatalogCandidate::Artist(artist) => {
                 let Some(id) = artist.id.clone() else { return };
-                CatalogOpened::Artist(id)
+                CatalogOpened::Artist(id.to_string())
             }
-            CatalogCandidate::Album(album) => CatalogOpened::Album(album.id.clone()),
+            CatalogCandidate::Album(album) => CatalogOpened::Album(album.id.to_string()),
         };
         self.dismiss(cx);
         cx.emit(opened);

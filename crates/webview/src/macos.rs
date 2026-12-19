@@ -64,11 +64,12 @@ impl Window {
         if let Some(agent) = target
             .agent
             .as_deref()
-            .or_else(|| (!target.interactive && !target.scripted()).then_some(USER_AGENT))
+            .or_else(|| (target.sign_in && target.script.is_none()).then_some(USER_AGENT))
         {
             unsafe { view.setCustomUserAgent(Some(&NSString::from_str(agent))) };
         }
-        if let Some(source) = &target.script {
+        let styling = crate::styling(target);
+        for source in target.script.iter().chain(&styling) {
             // The view copied the configuration, so the script goes into the copy it kept.
             let script = unsafe {
                 WKUserScript::initWithSource_injectionTime_forMainFrameOnly(
@@ -110,7 +111,7 @@ impl Window {
         window.center();
         // A background scripted window is never looked at. WebKit drives a view in a window that was never
         // ordered front all the same, so it stays off the screen.
-        let shown = target.visible();
+        let shown = target.shown;
         if shown {
             window.makeKeyAndOrderFront(None);
         }
@@ -121,7 +122,7 @@ impl Window {
             view,
             cookies,
             fetch: Rc::new(RefCell::new(Fetch::Idle)),
-            shown,
+            shown: target.shown,
             dismissed: Rc::new(RefCell::new(false)),
         })
     }

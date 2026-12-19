@@ -12,8 +12,9 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::future::join_all;
 use gpui::{App, Context, Entity, SharedString, Task};
 use music::connect::Collection;
-use music::{Cause, MusicApi, Report, Stream, Track, TrackId};
-use scrobble::{self, Account, KeyRefused, Link, Play, Secret, Service};
+use music::features::{PublicService, ServiceIds};
+use music::{Cause, MediaKind, MusicApi, Report, Stream, Track, TrackId};
+use scrobble::{self, Account, KeyRefused, Link, Play, Secret, Service, Source, SourceIds};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinHandle};
@@ -23,7 +24,7 @@ use storage::Database;
 use crate::devices::collection_of;
 use crate::playback::PlaybackEvent;
 use crate::{
-    AppSettings, Io, Network, Outcome, Playback, PlaybackState, Reconnected, Session, Toast,
+    AppSettings, Io, Network, Outcome, Playback, PlaybackState, Reconnected, Session, Shelf, Toast,
     Toasts, join,
 };
 use backlog::{Backlog, Submit};
@@ -49,7 +50,7 @@ type Told = (Account, Now);
 /// What a service should show as playing right now.
 enum Now {
     /// This play, at this position.
-    Playing(Play, Duration),
+    Playing(Box<Play>, Duration),
     /// Nothing, after a pause or the end of playback.
     Stopped,
 }
@@ -331,7 +332,7 @@ impl Scrobbling {
             link: None,
             waiting: None,
         };
-        scrobbling.load(cx);
+        scrobbling.load();
         scrobbling.rebuild(cx);
         scrobbling
     }
@@ -454,27 +455,8 @@ impl Scrobbling {
         }
     }
 
-    /// Reads every service's account from the accounts folder, first moving the ones an older
-    /// Sonora left in `settings.json` there. An account that cannot move stays in settings for
-    /// the next launch to try again, and its service reads as unlinked until then.
-    fn load(&mut self, cx: &mut Context<Self>) {
-        let legacy = self.settings.read(cx).legacy_scrobbling().clone();
-        let mut moved = Vec::new();
-        for (service, old) in legacy {
-            match scrobble::store(&service, &old.account) {
-                Ok(()) => {
-                    log::info!("scrobble: moved the {service} account out of settings.json");
-                    moved.push((service, old.enabled));
-                }
-                Err(error) => log::warn!(
-                    "scrobble: cannot move the {service} account out of settings.json: {error:#}"
-                ),
-            }
-        }
-        self.settings.update(cx, |settings, cx| {
-            settings.forget_legacy_scrobbling(&moved, cx)
-        });
-
+    /// Reads every service's account from the accounts folder.
+    fn load(&mut self) {
         for row in &mut self.rows {
             row.account = scrobble::load(row.id());
             row.start(&self.wiring);
@@ -563,7 +545,7 @@ impl Scrobbling {
                 row.sent = false;
             }
         }
-        self.play = played(&track, self.started);
+        self.play = played(&track, self.started, source(&track, self.session.read(cx)));
         self.position = self.playback.read(cx).position();
         self.listening(true);
         self.report(Report::Playing, cx);
@@ -576,7 +558,9 @@ impl Scrobbling {
         let muted = self.muted(cx);
         for row in &mut self.rows {
             match (&self.play, muted || !row.live()) {
-                (Some(play), false) => row.tell(Now::Playing(play.clone(), self.position)),
+                (Some(play), false) => {
+                    row.tell(Now::Playing(Box::new(play.clone()), self.position))
+                }
                 _ => row.hide(),
             }
         }
@@ -719,10 +703,11 @@ impl Scrobbling {
             self.report(Report::Progress, cx);
         }
         let played = self.time_listened();
+        let threshold = self.settings.read(cx).scrobble_threshold();
         let Some(play) = self.play.as_ref() else {
             return;
         };
-        if !playing || !play.earned(played) {
+        if !playing || !play.earned(played, threshold) {
             return;
         }
 
@@ -740,7 +725,7 @@ impl Scrobbling {
 
         let muted = self.muted(cx);
         for row in &mut self.rows {
-            if muted || row.sent || !row.live() || !row.service.earned(play, played) {
+            if muted || row.sent || !row.live() || !row.service.earned(play, played, threshold) {
                 continue;
             }
             row.sent = true;
@@ -813,12 +798,12 @@ fn judge(
 }
 
 /// Turns a track into a listen. A track with no artist or no title is not submittable anywhere.
-fn played(track: &Track, at: SystemTime) -> Option<Play> {
+fn played(track: &Track, at: SystemTime, source: Option<Source>) -> Option<Play> {
     let artist = track
         .artist_refs
         .first()
         .map(|artist| artist.name.clone())
-        .unwrap_or_else(|| track.artists.clone());
+        .unwrap_or_else(|| track.artists.to_string());
     if artist.is_empty() || track.name.is_empty() {
         return None;
     }
@@ -826,10 +811,54 @@ fn played(track: &Track, at: SystemTime) -> Option<Play> {
     Some(Play {
         artist,
         title: track.name.clone(),
-        album: Some(track.album.clone()).filter(|album| !album.is_empty()),
+        album: (!track.album.is_empty()).then(|| track.album.to_string()),
         duration: track.duration,
         at,
-        isrc: track.isrc.clone().filter(|isrc| !isrc.is_empty()),
+        isrc: track.meta.isrc.clone().filter(|isrc| !isrc.is_empty()),
+        artists: track
+            .artist_refs
+            .iter()
+            .map(|artist| artist.name.clone())
+            .filter(|name| !name.is_empty())
+            .collect(),
+        track_number: (track.track_number > 0).then_some(track.track_number),
+        disc_number: (track.disc_number > 0).then_some(track.disc_number),
+        source,
+    })
+}
+
+/// Where `track` played, when it is a song of a public streaming service rather than a file or
+/// a song of the listener's own server. A song with no public page, such as an upload to an
+/// Apple Music library, counts as the listener's own.
+fn source(track: &Track, session: &Session) -> Option<Source> {
+    let id = track.id.as_ref()?.provider()?;
+    let service = session
+        .features_of(Shelf::Streaming)
+        .get::<PublicService>()?;
+    let client = session.client_of(Shelf::Streaming)?;
+    let url = client.share_url(MediaKind::Track, id)?;
+    let ids = match service.ids {
+        ServiceIds::Page => SourceIds::None,
+        ServiceIds::Spotify => SourceIds::Spotify {
+            album: track
+                .album_id
+                .as_ref()
+                .filter(|album| !album.is_empty())
+                .and_then(|album| client.share_url(MediaKind::Album, album.as_str())),
+            artists: track
+                .artist_refs
+                .iter()
+                .filter_map(|artist| artist.id.as_ref())
+                .filter_map(|artist| client.share_url(MediaKind::Artist, artist.as_str()))
+                .collect(),
+        },
+        ServiceIds::YouTube => SourceIds::YouTube(id.to_owned()),
+    };
+    Some(Source {
+        domain: service.domain.to_owned(),
+        name: session.provider_name().unwrap_or_default().to_owned(),
+        url,
+        ids,
     })
 }
 
