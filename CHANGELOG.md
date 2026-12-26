@@ -12,6 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - Sync with upstream Sonora [c0e4bfe3](https://github.com/sonorahq/sonora/blob/c0e4bfe3a7c3806d5d7b854f294d0be347475c3b/CHANGELOG.md).
+- Fork releases now include Windows and Linux builds only.
 
 ## [1.0.11] - 2026-12-18
 

@@ -102,21 +102,9 @@ The screenshots below show the upstream player; they are not screenshots of the 
 
 ## Installation
 
-Download builds from [this fork's releases](https://github.com/pelletiermaxime/sonora/releases).
+Download Windows and Linux builds from [this fork's releases](https://github.com/pelletiermaxime/sonora/releases).
 Upstream Homebrew, AUR, Flathub/repository, and Nix binary packages install upstream Sonora and
-do not contain this fork's additions. Until a fork release is published, build from source or
-download artifacts from a successful manual release workflow run.
-
-### macOS
-
-Download the fork's `sonora-*-macos.dmg`, then drag `Sonora.app` into Applications. The bundle
-contains both Apple Silicon and Intel executables and can update itself from this fork's releases.
-It is ad hoc signed and not notarized.
-If macOS quarantines the downloaded app, remove quarantine after checking its source:
-
-```sh
-xattr -dr com.apple.quarantine /Applications/Sonora.app
-```
+do not contain this fork's additions.
 
 ### Linux
 
@@ -186,8 +174,8 @@ Linux builds use the toolchain's default linker.
 The Nix flake's default package builds the checked-out fork from source.
 
 The inherited [release workflow](https://github.com/pelletiermaxime/sonora/actions/workflows/release.yml)
-builds Linux x86_64 and ARM64 binaries, AppImages and Flatpak bundles, a universal macOS DMG,
-and Windows x86_64 and ARM64 executables and installers. It reuses Rust and sccache caches.
+builds Linux binaries, AppImages and Flatpak bundles, plus Windows executables and installers.
+Both platforms support x86_64 and ARM64.
 
 - **Build without publishing:** run the `release` workflow manually, select the branch to build,
   and download its artifacts when all jobs finish. Branch builds use the commit hash in filenames.
@@ -255,15 +243,7 @@ Sonora is built with the help of some incredible open-source projects, including
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by
-[SignPath Foundation](https://signpath.org).
-
-The Windows executable and installer are built by GitHub Actions from this repository and signed
-through SignPath. The macOS app and disk image are built the same way, signed with Sonora's
-Developer ID certificate and notarized by Apple.
-
-- Reviewers: members of sonorahq
-- Approvers: [@nolight132](https://github.com/nolight132)
+This fork publishes unsigned Windows and Linux builds. Each release includes `SHA256SUMS`.
 
 What Sonora sends over the network, and to whom, is described in the
 [privacy policy](docs/PRIVACY.md).

@@ -1,8 +1,6 @@
 name: rerun
 
-# GitHub cancels a job it finds no hosted runner for within fifteen minutes, which keeps happening
-# to the macOS arm64 jobs while that pool is short of machines. Such a job never ran a step, so
-# this runs it again instead of leaving that to whoever notices. unacquired.sh decides which runs
+# Retry jobs cancelled before GitHub could assign a hosted runner. unacquired.sh decides which runs
 # qualify. It only reads the repository's own main, never the code of the run it looks at.
 on:
   workflow_run:
