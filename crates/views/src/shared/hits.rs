@@ -6,7 +6,7 @@ use gpui::{AnyElement, App, Entity, SharedString, div};
 use i18n::t;
 use music::TrackId;
 use router::{Destination, navigate};
-use state::{Hit, Kind, Origin, Peek, Playback, Sonora, Spot};
+use state::{Hit, Kind, Origin, Peek, Picked as _, Playback, Sonora, Spot};
 use ui::{ActiveTheme as _, Card, InlineLink, InlineLinks, Pinnable, Text, Theme, clock, tabular};
 
 use crate::shared::ahead::{CardAhead as _, rest};
@@ -101,7 +101,7 @@ impl HitCard for Hit {
                 .fallback("icons/list.svg")
                 .underline(),
             Hit::Radio(station) => Card::new(("station", place), station.name.clone())
-                .cover(station.cover.clone())
+                .cover(station.artwork().map(str::to_owned))
                 .fallback("icons/radio.svg")
                 .stops()
                 .when(current, |card| card.tint(theme.primary)),

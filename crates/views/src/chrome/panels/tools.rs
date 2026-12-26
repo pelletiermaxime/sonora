@@ -407,7 +407,7 @@ impl Tool for MiniPlayer {
     }
 
     fn icon(&self) -> &'static str {
-        "icons/external-link.svg"
+        "icons/picture-in-picture-2.svg"
     }
 
     fn press(&self, window: &mut Window, cx: &mut App) {
@@ -496,7 +496,7 @@ impl Tool for Sessions {
         let connect = devices.available();
         Some(
             sonora.listening.read(cx).room().is_some()
-                || (connect && (devices.jam().is_some() || devices.elsewhere().is_some())),
+                || (connect && (devices.jam().is_some() || devices.away().is_some())),
         )
     }
 

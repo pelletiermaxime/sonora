@@ -12,8 +12,8 @@ use input::{OpenSearch, SEARCH_CONTEXT, SearchQueue};
 use music::{Album, Playlist, SavedArtist, Station, Track};
 use router::Destination;
 use state::{
-    AlbumHit, AppSettings, ArtistHit, Genres, Hit, Kind, Listed, Network, Playback, PlaylistHit,
-    Search, Slot, Sonora,
+    AlbumHit, AppSettings, ArtistHit, Genres, Hit, Kind, Listed, Network, Picked as _, Playback,
+    PlaylistHit, Search, Slot, Sonora,
 };
 use ui::ActiveTheme as _;
 use ui::Input;
@@ -1475,7 +1475,7 @@ fn cover(hit: &Hit) -> Option<String> {
         Hit::Artist(artist) => artist.cover.clone(),
         Hit::Album(album) => album.cover.clone(),
         Hit::Playlist(list) => list.cover.clone(),
-        Hit::Radio(station) => station.cover.clone(),
+        Hit::Radio(station) => station.artwork().map(str::to_owned),
         Hit::Station(station) => station.cover.clone(),
     }
 }

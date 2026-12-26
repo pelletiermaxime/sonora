@@ -154,19 +154,11 @@ impl LoginView {
         let Some(slug) = self.credentials_for else {
             return;
         };
-        let Some((server, username, password)) = self.credentials.filled(slug, cx) else {
+        let Some(method) = self.credentials.filled(slug, false, cx) else {
             return;
         };
         self.clear_credentials(cx);
-        self.start(
-            slug,
-            SignIn::Credentials {
-                server,
-                username,
-                password,
-            },
-            cx,
-        );
+        self.start(slug, method, cx);
     }
 
     fn start(&mut self, slug: &'static str, method: SignIn, cx: &mut Context<Self>) {
@@ -426,7 +418,10 @@ impl LoginView {
             .outline()
             .small()
             .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+                cx.write_clipboard(
+                    gpui::ClipboardKind::Standard,
+                    ClipboardItem::new_string(url.clone()),
+                );
             })
     }
 

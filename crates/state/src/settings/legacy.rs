@@ -6,11 +6,12 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
+use archive::equalizer::{self, Profile, ProfileFiles};
+use archive::files::replace;
 use serde::Deserialize;
 use serde_json::{Map, Value as Json};
 
-use super::equalizer::{self, Profile, ProfileFiles};
-use super::{StateStore, StateValues, Values, file, write_settings};
+use super::{StateStore, StateValues, Values, file};
 use crate::panels::Panels;
 
 /// The file an older Sonora kept its preferences in, beside `settings.toml`.
@@ -37,11 +38,11 @@ pub(super) struct Imported {
 #[derive(Deserialize)]
 #[serde(default)]
 struct Legacy {
-    #[serde(deserialize_with = "equalizer::read_gains")]
+    #[serde(deserialize_with = "archive::equalizer::read_gains")]
     equalizer_bands: Vec<f32>,
-    #[serde(deserialize_with = "equalizer::Profile::read_all")]
+    #[serde(deserialize_with = "archive::equalizer::Profile::read_all")]
     equalizer_profiles: Vec<Profile>,
-    #[serde(deserialize_with = "equalizer::read_index")]
+    #[serde(deserialize_with = "archive::equalizer::read_index")]
     equalizer_profile: usize,
     equalizer_advanced: bool,
     sessions_button: bool,
@@ -144,11 +145,10 @@ pub(super) fn import(
         .context("cannot move the equalizer profiles over")?;
     if had_scrobblers {
         flat["scrobbling_off"] = serde_json::to_value(&values.scrobbling.off)?;
-        write_settings(&old, &serde_json::to_vec_pretty(&flat)?)
+        replace(&old, &serde_json::to_vec_pretty(&flat)?)
             .context("cannot remove migrated scrobbling accounts from legacy settings")?;
     }
-    write_settings(path, text.as_bytes())
-        .with_context(|| format!("cannot write {}", path.display()))?;
+    replace(path, text.as_bytes()).with_context(|| format!("cannot write {}", path.display()))?;
 
     if let Err(error) = fs::rename(&old, old.with_file_name(IMPORTED_FILE)) {
         log::warn!("settings: cannot rename {}: {error}", old.display());

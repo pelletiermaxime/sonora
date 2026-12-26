@@ -18,6 +18,8 @@ queue-return-playing = Back to now playing
 # player bar
 player-nothing-playing = Nothing playing
 player-shuffle = Shuffle
+player-shuffle-on = Shuffle on
+player-shuffle-smart = Smart shuffle
 player-repeat = Repeat
 player-repeat-all = Repeat all
 player-repeat-one = Repeat one
@@ -190,3 +192,7 @@ likers-more = Liked by { $first }, { $second } and { $others ->
 mini-player-title = Sonora mini player
 mini-player-new = Open mini player
 mini-player-main = Show main window
+
+# the audio stream, as volume mixers list it
+output-stream-track = Sonora · { $title } - { $artists }
+output-stream-title = Sonora · { $title }

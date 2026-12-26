@@ -11,25 +11,33 @@ mod file;
 mod legacy;
 mod themes;
 
+use self::equalizer::ProfilesReload;
 pub use self::equalizer::equalizer_profile_label;
 pub use self::themes::{ThemeFamily, ThemeOffer, ThemeVariant};
 pub(crate) use self::themes::{is_own_link, read_link as read_theme_link};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use archive::equalizer::{
+    DeviceRule, PROFILES_DIRECTORY, Profile, ProfileFiles, is_profile_path, load_profiles,
+    settle_rules,
+};
+use archive::files::replace;
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 use gpui::WindowDecorations;
 use gpui::{
     App, Bounds, Context, DisplayId, EventEmitter, Pixels, Size, Subscription, Task, Window,
     WindowBounds, point, px, size,
 };
-use lyrics::LOCAL;
+use logic::lyrics::sources::{
+    LYRICS_SOURCES, RomanizationScripts, lyrics_priority, place_lyrics_provider,
+};
+use logic::queue::gap_target;
 use music::{Codec, Quality, Transcode, WritingSystem};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
 use rusqlite::{OptionalExtension, params};
@@ -39,13 +47,11 @@ use ui::{
     Layout, Look, Mode, Pace, Pin, Rounding, RowSize, Sorting, Stillness, ThemeKind, ThemeOverrides,
 };
 
-use self::equalizer::{Profile, ProfileFiles};
-use crate::equalizer::DeviceRule;
 use crate::panels::{Item, Panels, StoredPanels};
 use crate::pins::PinSort;
-use crate::queue::{Resume, gap_target};
+use crate::queue::Resume;
 use crate::updates::{Channel, updates_itself};
-use crate::{Hit, Outcome, Repeat, Sonora, Toasts};
+use crate::{Hit, Outcome, Repeat, Shuffle, Sonora, Toasts};
 
 /// How Sonora is named on the device list of the provider's apps. `Both` is the app's name with
 /// the computer's in brackets, so two machines on one account tell apart.
@@ -190,6 +196,45 @@ impl DiscordName {
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|name| name.id() == id)
     }
+
+    /// Whether this name says which track is playing.
+    fn names_track(self) -> bool {
+        match self {
+            Self::Sonora | Self::Provider | Self::Music => false,
+            Self::Title | Self::Artist | Self::AlbumArtist | Self::ArtistTitle => true,
+        }
+    }
+}
+
+/// What Discord's member list shows of the status: the name set by `DiscordName`, the track's
+/// artists or its title. The profile card is the same whichever is picked.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiscordDisplay {
+    #[default]
+    Name,
+    Artist,
+    Title,
+}
+
+impl DiscordDisplay {
+    pub const ALL: [Self; 3] = [Self::Name, Self::Artist, Self::Title];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Artist => "artist",
+            Self::Title => "title",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Name => "settings-discord-name",
+            Self::Artist => "settings-discord-name-artist",
+            Self::Title => "settings-discord-name-title",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,60 +286,6 @@ pub enum SideTab {
     Members,
     /// The listeners' comments on the song playing, on a provider that keeps them.
     Comments,
-}
-
-/// The writing systems lyrics romanization applies to. Only CJK are enabled by default.
-/// A partial table in `settings.toml` keeps the defaults for the scripts it leaves out.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RomanizationScripts {
-    japanese: bool,
-    chinese: bool,
-    korean: bool,
-    cyrillic: bool,
-    greek: bool,
-    arabic: bool,
-    other: bool,
-}
-
-impl RomanizationScripts {
-    pub fn contains(self, writing_system: WritingSystem) -> bool {
-        match writing_system {
-            WritingSystem::Japanese => self.japanese,
-            WritingSystem::Chinese => self.chinese,
-            WritingSystem::Korean => self.korean,
-            WritingSystem::Cyrillic => self.cyrillic,
-            WritingSystem::Greek => self.greek,
-            WritingSystem::Arabic => self.arabic,
-            WritingSystem::Other => self.other,
-        }
-    }
-
-    fn set(&mut self, writing_system: WritingSystem, enabled: bool) {
-        match writing_system {
-            WritingSystem::Japanese => self.japanese = enabled,
-            WritingSystem::Chinese => self.chinese = enabled,
-            WritingSystem::Korean => self.korean = enabled,
-            WritingSystem::Cyrillic => self.cyrillic = enabled,
-            WritingSystem::Greek => self.greek = enabled,
-            WritingSystem::Arabic => self.arabic = enabled,
-            WritingSystem::Other => self.other = enabled,
-        }
-    }
-}
-
-impl Default for RomanizationScripts {
-    fn default() -> Self {
-        Self {
-            japanese: true,
-            chinese: true,
-            korean: true,
-            cyrillic: false,
-            greek: false,
-            arabic: false,
-            other: false,
-        }
-    }
 }
 
 /// The views of the fullscreen player the visualizer is drawn in. Only the cover has it by
@@ -417,21 +408,6 @@ const DEFAULT_LYRICS_SCALE: f32 = 1.;
 const DEFAULT_STARTUP: &str = "home";
 /// "Whatever the platform uses".
 pub const SYSTEM_FONT: &str = "auto";
-/// Every lyrics source Sonora knows by the name its provider reports, in the order a fresh
-/// install prefers them.
-pub const LYRICS_SOURCES: [&str; 11] = [
-    LOCAL,
-    "Subsonic",
-    "Jellyfin",
-    "Plex",
-    lyrics::UNISON,
-    "Apple Music",
-    "Spotify",
-    "YouTube Music",
-    "LrcLib",
-    "Kugou",
-    "NetEase",
-];
 
 /// A pin together with the provider it belongs to. The pin is flattened so the stored JSON
 /// reads as a pin with one extra `slug` key.
@@ -670,15 +646,15 @@ struct Equalizer {
     profile: String,
     /// The bass and treble shelves laid over whichever sound plays, in decibels, read leniently
     /// like the profiles.
-    #[serde(deserialize_with = "equalizer::read_tone")]
+    #[serde(deserialize_with = "archive::equalizer::read_tone")]
     bass: f64,
-    #[serde(deserialize_with = "equalizer::read_tone")]
+    #[serde(deserialize_with = "archive::equalizer::read_tone")]
     treble: f64,
     /// Which sound plays once the sound moves to a device, one rule per device, read leniently
     /// like the profiles.
     #[serde(
-        deserialize_with = "equalizer::read_rules",
-        serialize_with = "equalizer::write_rules"
+        deserialize_with = "archive::equalizer::read_rules",
+        serialize_with = "archive::equalizer::write_rules"
     )]
     rules: Vec<DeviceRule>,
 }
@@ -759,6 +735,7 @@ struct Sessions {
 struct Discord {
     presence: bool,
     name: DiscordName,
+    display: DiscordDisplay,
     show_paused: bool,
     badge: DiscordBadge,
     without_details: bool,
@@ -923,21 +900,24 @@ impl PageWidth {
 struct FileChanges {
     settings: bool,
     themes: bool,
+    profiles: bool,
 }
 
 impl FileChanges {
     const ALL: Self = Self {
         settings: true,
         themes: true,
+        profiles: true,
     };
 
     fn merge(&mut self, other: Self) {
         self.settings |= other.settings;
         self.themes |= other.themes;
+        self.profiles |= other.profiles;
     }
 
     fn any(self) -> bool {
-        self.settings || self.themes
+        self.settings || self.themes || self.profiles
     }
 }
 
@@ -1092,7 +1072,7 @@ impl Default for Lyrics {
     fn default() -> Self {
         Self {
             enabled: true,
-            // Kugou and NetEase, the last two, start switched off.
+            // Kugou, NetEase and Genius, the last three, start switched off.
             sources: {
                 // sorted, as switching a source keeps them
                 let mut sources: Vec<String> = LYRICS_SOURCES[..9]
@@ -1140,6 +1120,7 @@ impl Default for Discord {
         Self {
             presence: false,
             name: DiscordName::Sonora,
+            display: DiscordDisplay::Name,
             show_paused: false,
             badge: DiscordBadge::Off,
             without_details: false,
@@ -1170,7 +1151,7 @@ impl Values {
     /// The values as they are used, with whatever a hand edit or an older Sonora left settled
     /// against the stored equalizer `profiles`.
     fn settled(mut self, profiles: &[Profile]) -> Self {
-        self.settle_equalizer(profiles);
+        settle_rules(&mut self.equalizer.rules, profiles);
         self
     }
 }
@@ -1196,7 +1177,10 @@ struct StateValues {
     sidebar_right_open: bool,
     sidebar_right_tab: SideTab,
     fullscreen_tab: Option<SideTab>,
+    /// How the queue shuffles, kept as two switches since an older build reads the first one as
+    /// a plain on or off.
     shuffle: bool,
+    smart_shuffle: bool,
     repeat: Repeat,
     radio: bool,
     /// The provider the last session signed in to, or `None` while nothing was ever chosen or
@@ -1245,6 +1229,7 @@ impl Default for StateValues {
             sidebar_right_tab: SideTab::Queue,
             fullscreen_tab: Some(SideTab::Lyrics),
             shuffle: false,
+            smart_shuffle: false,
             repeat: Repeat::Off,
             radio: true,
             provider: None,
@@ -1447,6 +1432,12 @@ pub struct Reloaded;
 
 impl EventEmitter<Reloaded> for AppSettings {}
 
+/// Another program changed the equalizer profile that plays, and nothing else that `Reloaded`
+/// stands for.
+pub(crate) struct PlayingProfileChanged;
+
+impl EventEmitter<PlayingProfileChanged> for AppSettings {}
+
 impl AppSettings {
     /// Loads from the standard config and data paths.
     pub fn load(database: Database) -> Self {
@@ -1474,7 +1465,7 @@ impl AppSettings {
             }
         };
         let profiles_path = profiles_path(&path);
-        let (named, profile_files) = equalizer::load_profiles(&profiles_path);
+        let (named, profile_files) = load_profiles(&profiles_path);
         let read = bytes.map(|bytes| {
             let text = String::from_utf8_lossy(&bytes);
             warn_unknown(&path, &text);
@@ -1515,7 +1506,7 @@ impl AppSettings {
                         .parent()
                         .map_or(Ok(()), fs::create_dir_all)
                         .context("cannot create the settings folder")
-                        .and_then(|()| write_settings(&path, file::HEADER.as_bytes()));
+                        .and_then(|()| replace(&path, file::HEADER.as_bytes()));
                     let disk = match created {
                         Ok(()) => Some(file::HEADER.as_bytes().to_vec()),
                         Err(error) => {
@@ -1666,6 +1657,22 @@ impl AppSettings {
     /// What the Discord status names itself after "listening to".
     pub fn discord_name(&self) -> DiscordName {
         self.values.discord.name
+    }
+
+    /// The name the Discord status goes out with. While details are hidden, a name that says which
+    /// track is playing gives way to Sonora's.
+    pub fn discord_shown_name(&self) -> DiscordName {
+        match self.values.discord.name {
+            name if self.values.discord.without_details && name.names_track() => {
+                DiscordName::Sonora
+            }
+            name => name,
+        }
+    }
+
+    /// What Discord's member list shows of the status.
+    pub fn discord_display(&self) -> DiscordDisplay {
+        self.values.discord.display
     }
 
     /// Whether the Discord status stays up while the track is paused.
@@ -1955,8 +1962,11 @@ impl AppSettings {
             .filter(|tab| *tab != SideTab::Lyrics || self.lyrics_enabled())
     }
 
-    pub fn shuffle(&self) -> bool {
-        self.state.shuffle
+    pub fn shuffle(&self) -> Shuffle {
+        match self.state.shuffle && self.state.smart_shuffle {
+            true => Shuffle::Smart,
+            false => self.state.shuffle.into(),
+        }
     }
 
     pub fn repeat(&self) -> Repeat {
@@ -2468,6 +2478,11 @@ impl AppSettings {
         self.schedule_save(cx);
     }
 
+    pub fn set_discord_display(&mut self, display: DiscordDisplay, cx: &mut Context<Self>) {
+        self.values.discord.display = display;
+        self.schedule_save(cx);
+    }
+
     pub fn set_fullscreen_controls_autohide(
         &mut self,
         fca: FullscreenControlsAutohide,
@@ -2904,8 +2919,9 @@ impl AppSettings {
         self.schedule_state_save(cx);
     }
 
-    pub fn set_shuffle(&mut self, shuffle: bool, cx: &mut Context<Self>) {
-        self.state.shuffle = shuffle;
+    pub fn set_shuffle(&mut self, shuffle: Shuffle, cx: &mut Context<Self>) {
+        self.state.shuffle = shuffle.shuffles();
+        self.state.smart_shuffle = shuffle == Shuffle::Smart;
         self.schedule_state_save(cx);
     }
 
@@ -3518,7 +3534,7 @@ impl AppSettings {
         SettingsSave::Complete
     }
 
-    /// Watches the config and themes folders for changes made by another program.
+    /// Watches the settings, the themes and the equalizer profiles for changes made by another program.
     pub fn watch_files(&mut self, cx: &mut Context<Self>) {
         let (Some(folder), Some(settings_name)) = (self.path.parent(), self.path.file_name())
         else {
@@ -3541,6 +3557,7 @@ impl AppSettings {
         {
             settings_paths.push(path);
         }
+        let profiles = folder.join(PROFILES_DIRECTORY);
         let mut theme_roots = vec![folder.join(THEMES_DIRECTORY)];
         if fs::symlink_metadata(&themes).is_ok_and(|metadata| metadata.file_type().is_dir())
             && let Ok(path) = fs::canonicalize(&themes)
@@ -3556,8 +3573,13 @@ impl AppSettings {
         let watcher = RecommendedWatcher::new(
             move |result: notify::Result<Event>| match result {
                 Ok(event) => {
-                    let changed =
-                        changed_files(&event, &settings_paths, &theme_roots, case_insensitive);
+                    let changed = changed_files(
+                        &event,
+                        &settings_paths,
+                        &theme_roots,
+                        &profiles,
+                        case_insensitive,
+                    );
                     if changed.any() {
                         sender.send(changed).ok();
                     }
@@ -3606,11 +3628,15 @@ impl AppSettings {
                     next
                 };
                 let mut disconnected = false;
+                // A program that keeps writing a profile, as a dragged slider does, is still heard.
+                let limit = cx.background_executor().timer(RELOAD_DELAY * 3);
+                tokio::pin!(limit);
                 loop {
                     let delay = cx.background_executor().timer(RELOAD_DELAY);
                     tokio::pin!(delay);
                     tokio::select! {
                         biased;
+                        _ = &mut limit, if pending.profiles => break,
                         next = changes.recv() => match next {
                             Some(next) => {
                                 retry_attempts = 0;
@@ -3642,13 +3668,14 @@ impl AppSettings {
             }
         }));
         // An edit made between `load` and the watch would go unseen, and app saves would then
-        // refuse to overwrite it. Reading the one settings file again is a byte comparison when
-        // nothing changed. The themes are not read again: they cost far more, and a missed edit
+        // refuse to overwrite it. Reading the settings file and the few profiles again is a byte
+        // comparison when nothing changed. The themes are not read again: they cost far more, and a missed edit
         // there only shows at the next one.
         trigger
             .send(FileChanges {
                 settings: true,
                 themes: false,
+                profiles: true,
             })
             .ok();
     }
@@ -3668,6 +3695,11 @@ impl AppSettings {
         } else {
             (false, false)
         };
+        // The settings name profiles, so the profiles are read first.
+        let profiles = match changed.profiles {
+            true => self.reload_profiles(),
+            false => ProfilesReload::default(),
+        };
         let settings = match changed.settings {
             true => self.reload_settings(cx),
             false => SettingsReload::Unchanged,
@@ -3675,14 +3707,17 @@ impl AppSettings {
         let settings_changed = matches!(settings, SettingsReload::Changed);
         if settings_changed || previous_theme != self.theme_overrides() {
             cx.emit(Reloaded);
+        } else if profiles.playing {
+            cx.emit(PlayingProfileChanged);
         }
         // a file that recovers by being emptied or deleted changes no value but unblocks observers
-        if themes_changed || settings_changed || self.writable != was_writable {
+        if themes_changed || profiles.changed || settings_changed || self.writable != was_writable {
             cx.notify();
         }
         FileChanges {
             settings: matches!(settings, SettingsReload::Retry),
             themes: themes_retry,
+            profiles: profiles.retry,
         }
     }
 
@@ -3828,6 +3863,7 @@ fn changed_files(
     event: &Event,
     settings: &[PathBuf],
     theme_roots: &[PathBuf],
+    profiles: &Path,
     case_insensitive: bool,
 ) -> FileChanges {
     if event.need_rescan() {
@@ -3853,6 +3889,17 @@ fn changed_files(
         if is_setting {
             changed.settings = true;
             continue;
+        }
+
+        let profile = |path: &Path| {
+            same_path(path, profiles, case_insensitive)
+                || (is_profile_path(path)
+                    && path
+                        .parent()
+                        .is_some_and(|parent| same_path(parent, profiles, case_insensitive)))
+        };
+        if profile(&absolute) || canonical.as_deref().is_some_and(profile) {
+            changed.profiles = true;
         }
 
         let theme_path = |path: &Path| {
@@ -3935,61 +3982,10 @@ fn save_settings(path: &Path, bytes: &[u8], previous: Option<&[u8]>) -> Result<(
     if let Some(previous) =
         previous.filter(|previous| file::read(&String::from_utf8_lossy(previous)).is_ok())
     {
-        write_settings(&path.with_file_name("settings.backup.toml"), previous)
+        replace(&path.with_file_name("settings.backup.toml"), previous)
             .context("cannot back up settings")?;
     }
-    write_settings(path, bytes)
-}
-
-/// Replaces settings with a synced file beside the destination, so an interrupted save leaves
-/// the previous contents intact. Symlinks keep pointing to their target. On unix only the owner
-/// may read it, since an older Sonora kept scrobbling keys in it.
-fn write_settings(path: &Path, bytes: &[u8]) -> Result<()> {
-    let path = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            fs::canonicalize(path).context("cannot resolve settings symlink")?
-        }
-        Ok(_) => path.to_owned(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
-        Err(error) => return Err(error).context("cannot inspect settings file"),
-    };
-    let parent = path.parent().context("cannot find settings directory")?;
-    match fs::metadata(&path) {
-        Ok(metadata) => anyhow::ensure!(
-            !metadata.permissions().readonly(),
-            "cannot write read-only settings file"
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("cannot read settings permissions"),
-    }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".settings-")
-        .tempfile_in(parent)
-        .context("cannot create temporary settings file")?;
-    temporary
-        .write_all(bytes)
-        .context("cannot write temporary settings file")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        temporary
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .context("cannot restrict settings permissions")?;
-    }
-    temporary
-        .as_file()
-        .sync_all()
-        .context("cannot sync temporary settings file")?;
-    temporary
-        .persist(&path)
-        .map_err(|error| error.error)
-        .context("cannot replace settings file")?;
-    #[cfg(unix)]
-    if let Err(error) = fs::File::open(parent).and_then(|folder| folder.sync_all()) {
-        log::debug!("settings: cannot sync {}: {error}", parent.display());
-    }
-    Ok(())
+    replace(path, bytes)
 }
 
 /// Writes the staged runtime state and position in one transaction. The runtime state carries
@@ -4044,7 +4040,7 @@ fn warn_unknown(path: &Path, text: &str) {
 
 /// The folder of named equalizer profiles beside the settings file.
 fn profiles_path(settings: &Path) -> PathBuf {
-    settings.with_file_name(equalizer::PROFILES_DIRECTORY)
+    settings.with_file_name(PROFILES_DIRECTORY)
 }
 
 /// The name of the equalizer profile that plays, or empty for anything that is not a name, such
@@ -4180,69 +4176,85 @@ fn read_keybinds<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-/// The saved source order with every source it does not know put in, each right after the nearest
-/// source before it in the default order, or last when the list has none of those. A source added
-/// since a list was saved then ranks where a fresh install has it.
-fn lyrics_priority(saved: &[String]) -> Vec<String> {
-    let mut order: Vec<String> = Vec::new();
-    for name in saved.iter().map(String::as_str) {
-        if LYRICS_SOURCES.contains(&name) && !order.iter().any(|held| held == name) {
-            order.push(name.to_owned());
-        }
-    }
-    for (index, name) in LYRICS_SOURCES.iter().enumerate() {
-        if order.iter().any(|held| held == name) {
-            continue;
-        }
-        let after = LYRICS_SOURCES[..index]
-            .iter()
-            .rev()
-            .find_map(|before| order.iter().position(|held| held == before));
-        order.insert(after.map_or(order.len(), |at| at + 1), (*name).to_owned());
-    }
-    order
-}
-
-/// The positions in `order` that hold an enabled source.
-fn enabled_slots(order: &[String], enabled: &[String]) -> Vec<usize> {
-    (0..order.len())
-        .filter(|index| enabled.contains(&order[*index]))
-        .collect()
-}
-
-/// Moves `provider` into a gap between the enabled sources and writes them back into the slots
-/// they held, so disabled sources stay where they were. Returns whether anything moved.
-fn place_lyrics_provider(
-    order: &mut [String],
-    enabled: &[String],
-    provider: &str,
-    gap: usize,
-) -> bool {
-    let slots = enabled_slots(order, enabled);
-    let mut visible: Vec<String> = slots.iter().map(|index| order[*index].clone()).collect();
-    let Some(from) = visible.iter().position(|name| name == provider) else {
-        return false;
-    };
-    let to = match gap > from {
-        true => gap - 1,
-        false => gap,
-    };
-    if to == from || to >= visible.len() {
-        return false;
-    }
-    let moved = visible.remove(from);
-    visible.insert(to, moved);
-    for (index, name) in slots.into_iter().zip(visible) {
-        order[index] = name;
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
+    use lyrics::LOCAL;
+
     use super::*;
     use crate::queue::Stub;
+    use gpui::{AppContext as _, TestAppContext};
+    use music::equalizer::{Curve, Preamp};
     use ui::PinKind;
+
+    #[test]
+    fn profile_events_include_atomic_replacements_and_folder_changes() {
+        let root = tempfile::tempdir().unwrap();
+        let profiles = root.path().join(PROFILES_DIRECTORY);
+        let classify = |event: Event| changed_files(&event, &[], &[], &profiles, false);
+        let event = Event::new(EventKind::Modify(notify::event::ModifyKind::Any))
+            .add_path(profiles.join("pending"));
+        assert!(!classify(event.clone()).any());
+        let changes = classify(event.add_path(profiles.join("Amp.json")));
+        assert!(changes.profiles && !changes.themes && !changes.settings);
+        assert!(!classify(Event::new(EventKind::Any).add_path(root.path().join("Amp.json"))).any());
+        assert!(classify(Event::new(EventKind::Any).add_path(profiles.clone())).profiles);
+    }
+
+    #[gpui::test]
+    fn profile_edits_reach_the_playing_curve_without_losing_other_edits(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.toml");
+        let folder = profiles_path(&path);
+        fs::create_dir(&folder).unwrap();
+        fs::write(
+            &path,
+            "[equalizer]\nenabled = true\nprofile = 'Amp'\nrules = [{ output = 'other', profile = 'Amp' }]\n",
+        )
+        .unwrap();
+        let amp = folder.join("Amp.json");
+        fs::write(&amp, r#"{"preamp":-2}"#).unwrap();
+        let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+        let settings = cx.new(|_| AppSettings::load_from(path, store));
+        let equalizer = cx.new(|cx| crate::Equalizer::new(settings.clone(), cx));
+        let reload = |cx: &mut TestAppContext| {
+            let changed = FileChanges {
+                profiles: true,
+                ..Default::default()
+            };
+            settings.update(cx, |settings, cx| settings.reload_files(changed, cx))
+        };
+
+        let local = Curve::new(Preamp::Manual(-3.), vec![]).unwrap();
+        equalizer.update(cx, |equalizer, cx| equalizer.set_curve(local.clone(), cx));
+        fs::write(folder.join("Studio.json"), r#"{"preamp":-4}"#).unwrap();
+        assert!(!reload(cx).any());
+        cx.update(|cx| {
+            assert_eq!(settings.read(cx).equalizer_curve(), local);
+            assert_eq!(equalizer.read(cx).history(), (true, false));
+        });
+
+        settings.update(cx, |settings, _| settings.sync_profiles());
+        fs::write(&amp, "{").unwrap();
+        assert!(reload(cx).profiles);
+        cx.update(|cx| assert_eq!(equalizer.read(cx).curve(), &local));
+        fs::write(&amp, r#"{"preamp":-6}"#).unwrap();
+        assert!(!reload(cx).any());
+        cx.update(|cx| {
+            assert_eq!(equalizer.read(cx).played().preamp(), Preamp::Manual(-6.));
+            assert_eq!(equalizer.read(cx).history(), (false, false));
+        });
+
+        fs::remove_dir_all(&folder).unwrap();
+        reload(cx);
+        cx.update(|cx| assert_eq!(equalizer.read(cx).curve(), &Curve::bands(&[])));
+        fs::create_dir(&folder).unwrap();
+        fs::write(&amp, r#"{"preamp":-6}"#).unwrap();
+        reload(cx);
+        cx.update(|cx| {
+            assert_eq!(equalizer.read(cx).curve().preamp(), Preamp::Manual(-6.));
+            assert_eq!(settings.read(cx).equalizer_rules().len(), 1);
+        });
+    }
 
     #[test]
     fn taskbar_progress_defaults_on_and_loads_off_from_settings_after_a_restart() {
@@ -4255,6 +4267,24 @@ mod tests {
         let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
         let settings = AppSettings::load_from(path, store);
         assert!(!settings.taskbar_progress());
+    }
+
+    #[test]
+    fn hidden_discord_details_drop_only_names_that_give_the_track_away() {
+        let shown = |name: &str, hidden: bool| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("settings.toml");
+            fs::write(
+                &path,
+                format!("[discord]\nname = \"{name}\"\nwithout_details = {hidden}\n"),
+            )
+            .unwrap();
+            let store = StateStore::new(Database::at(root.path().join("state.sqlite")));
+            AppSettings::load_from(path, store).discord_shown_name()
+        };
+        assert_eq!(shown("artist-title", false), DiscordName::ArtistTitle);
+        assert_eq!(shown("artist-title", true), DiscordName::Sonora);
+        assert_eq!(shown("music", true), DiscordName::Music);
     }
 
     #[test]
@@ -4316,7 +4346,8 @@ mod tests {
                 "YouTube Music",
                 "LrcLib",
                 "Kugou",
-                "NetEase"
+                "NetEase",
+                "Genius"
             ]
             .map(str::to_owned)
         );
@@ -4330,61 +4361,6 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&values).unwrap()).unwrap();
         assert_eq!(loaded.lyrics.priority, values.lyrics.priority);
         assert_eq!(loaded.lyrics.sources, values.lyrics.sources);
-    }
-
-    #[test]
-    fn lyrics_priority_ignores_unknown_and_duplicate_sources_and_appends_missing_ones() {
-        let order = lyrics_priority(&["LrcLib".into(), "unknown".into(), "LrcLib".into()]);
-        assert_eq!(order[0], "LrcLib");
-        assert_eq!(order.len(), LYRICS_SOURCES.len());
-        assert!(!order.iter().any(|name| name == "unknown"));
-        assert_eq!(order.iter().filter(|name| *name == "LrcLib").count(), 1);
-    }
-
-    #[test]
-    fn dropping_lyrics_sources_lands_in_the_gap_and_preserves_disabled_slots() {
-        let mut order = vec![
-            "Spotify".into(),
-            "YouTube Music".into(),
-            "LrcLib".into(),
-            "Apple Music".into(),
-        ];
-        let enabled = vec!["Spotify".into(), "LrcLib".into(), "Apple Music".into()];
-        assert!(place_lyrics_provider(
-            &mut order,
-            &enabled,
-            "Apple Music",
-            0
-        ));
-        assert_eq!(
-            order,
-            vec!["Apple Music", "YouTube Music", "Spotify", "LrcLib"]
-        );
-        assert!(place_lyrics_provider(
-            &mut order,
-            &enabled,
-            "Apple Music",
-            3
-        ));
-        assert_eq!(
-            order,
-            vec!["Spotify", "YouTube Music", "LrcLib", "Apple Music"]
-        );
-        assert!(place_lyrics_provider(&mut order, &enabled, "Spotify", 2));
-        assert_eq!(
-            order,
-            vec!["LrcLib", "YouTube Music", "Spotify", "Apple Music"]
-        );
-        assert!(!place_lyrics_provider(&mut order, &enabled, "Spotify", 1));
-        assert!(!place_lyrics_provider(&mut order, &enabled, "Spotify", 2));
-        assert!(!place_lyrics_provider(&mut order, &enabled, "Spotify", 9));
-        assert!(!place_lyrics_provider(
-            &mut order,
-            &enabled,
-            "YouTube Music",
-            0
-        ));
-        assert!(!place_lyrics_provider(&mut order, &[], "Spotify", 0));
     }
 
     fn resume(provider: &str, playing: &str, position: f32) -> Resume {

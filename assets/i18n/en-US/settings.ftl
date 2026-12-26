@@ -233,6 +233,8 @@ settings-discord = Show on Discord
 settings-discord-detail = Put the track you are playing on your Discord profile
 settings-discord-name = Status name
 settings-discord-name-detail = What the status is called after the "Listening to" that your friends see
+settings-discord-display = Member list
+settings-discord-display-detail = What friends see under your name in the member list: the status name, the artist or the title
 settings-discord-name-provider = Provider
 settings-discord-name-music = Music
 settings-discord-name-title = Title
@@ -254,14 +256,16 @@ settings-discord-hide-on-connect = Hide during Spotify Connect
 settings-discord-hide-on-connect-detail = Leave the status to Spotify's own while Sonora plays as a Spotify device or another device plays
 settings-discord-buttons = Buttons
 settings-discord-buttons-detail = Links under the status for your friends to open, one to the track on its service and one to Sonora
+settings-discord-provider-button-warning = Only appears for songs with a public page, not local files or songs from your own server
 
 # what screen readers call the preview of the Discord status
 settings-discord-preview = Discord status preview
 settings-discord-preview-listening = Listening to { $name }
+settings-discord-preview-member-list = Discord member list preview
 settings-discord-preview-music = Music
 settings-discord-preview-elapsed = { $time } elapsed
 settings-discord-preview-listen-on = Listen on { $provider }
-settings-discord-preview-hint = Click the name, the badge or a button to change it
+settings-discord-preview-hint = Click a name, the badge or a button to change it
 
 # the Discord status when the track is left out of it
 discord-listening = Listening to music
@@ -355,9 +359,15 @@ settings-stay-awake-detail = Prevent sleep while playing and keep the display on
 settings-sleep-off = Off
 settings-sleep-end-of-track = End of track
 settings-sleep-minutes = { $count } mins
+# SoundCloud refuses Sonora on Windows and macOS even with the module
+-protected-tracks = { PLATFORM() ->
+    [windows] Apple Music tracks
+    [macos] Apple Music tracks
+   *[other] Apple Music tracks and label releases on SoundCloud
+}
 settings-widevine = Widevine module
-settings-widevine-detail = Apple Music tracks and label releases on SoundCloud are encrypted and need Google's Widevine module. Sonora uses one it downloaded from Google with your consent, or else the copy a browser here already has.
-settings-widevine-none = Apple Music tracks and label releases on SoundCloud are encrypted and need Google's Widevine module. No browser here has one, so Sonora can download it from Google with your consent.
+settings-widevine-detail = { -protected-tracks } are encrypted and need Google's Widevine module. Sonora uses one it downloaded from Google with your consent, or else the copy a browser here already has.
+settings-widevine-none = { -protected-tracks } are encrypted and need Google's Widevine module. No browser here has one, so Sonora can download it from Google with your consent.
 settings-widevine-asking = Waiting for your answer
 settings-widevine-installed = Found in a browser
 settings-widevine-fetched = Downloaded from Google
@@ -402,8 +412,8 @@ soloist-problem-account-detail = That Spotify app is signed in as { $name }, not
 soloist-problem-waited = Nobody picked the device
 soloist-problem-waited-detail = Pairing waits ten minutes. Try again with a Spotify app at hand.
 soloist-problem-pairing = Pairing failed
-widevine-prompt-wanted = Apple Music tracks and label releases on SoundCloud are encrypted and need Google's Widevine module. No browser on this computer has one. Sonora can download it from Google's servers, the same file Chrome installs, and keep it in its own folder.
-widevine-prompt-replace = Apple Music tracks and label releases on SoundCloud are encrypted and need Google's Widevine module. A browser on this computer has one, and Sonora can download Google's own copy to use instead, the same file Chrome installs, kept in its own folder.
+widevine-prompt-wanted = { -protected-tracks } are encrypted and need Google's Widevine module. No browser on this computer has one. Sonora can download it from Google's servers, the same file Chrome installs, and keep it in its own folder.
+widevine-prompt-replace = { -protected-tracks } are encrypted and need Google's Widevine module. A browser on this computer has one, and Sonora can download Google's own copy to use instead, the same file Chrome installs, kept in its own folder.
 widevine-prompt-terms = Version { $version } is downloaded. Installing it means accepting Google's terms for the module:
 widevine-prompt-download = Download
 widevine-prompt-accept = Accept and install
@@ -472,6 +482,7 @@ settings-lyrics-provider-unison = Unison
 settings-lyrics-provider-lrclib = LRCLIB
 settings-lyrics-provider-kugou = Kugou
 settings-lyrics-provider-netease = NetEase
+settings-lyrics-provider-genius = Genius
 settings-romanization-cyrillic = Cyrillic
 settings-romanization-greek = Greek
 settings-romanization-other = Other writing systems
@@ -499,8 +510,9 @@ settings-provider-accounts = Accounts
 settings-provider-status-account = { $status } · { $account }
 settings-profile-account = { $provider } · { $account }
 settings-sign-out = Sign out
+settings-provider-edit = Edit server
 settings-lastfm = Last.fm
-settings-lastfm-detail = Since 1 December 2026, Last.fm only accepts Last.fm Pro accounts.
+settings-lastfm-detail = Enter your own Last.fm API key and shared secret for scrobbling and listening history in Discover.
 settings-librefm = Libre.fm
 settings-listenbrainz = ListenBrainz
 settings-listenbrainz-detail = Paste a user token from your ListenBrainz settings page. Leave the server address empty unless you run your own ListenBrainz or a tool such as multi-scrobbler.
@@ -514,9 +526,10 @@ settings-scrobble-on = Connected
 settings-scrobble-waiting = Waiting for your browser…
 settings-scrobble-as = Scrobbling as { $name }
 settings-scrobble-failed = Could not connect
-settings-scrobble-key-refused = Key refused, needs Last.fm Pro
+settings-scrobble-key-refused = API key refused
 settings-scrobble-connect = Connect
 settings-scrobble-disconnect = Disconnect
+settings-scrobble-own-key = Use your own API key
 settings-scrobble-title = Connect { $service }
 settings-scrobble-request = Get an API key
 settings-scrobble-token-request = Get a token

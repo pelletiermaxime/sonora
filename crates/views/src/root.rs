@@ -57,6 +57,9 @@ use crate::{
 const SHELL_ZOOM: f32 = 0.03;
 /// How close the opening zoom comes to its end before it counts as landed.
 const SHELL_ZOOM_REST: f32 = 1e-3;
+/// The most a fading layer shows of itself. It still lands every pixel whole yet keeps the layer
+/// a backdrop root, which a layer at full opacity is not.
+const NEARLY_WHOLE: f32 = 0.9999;
 /// The paint layer toasts take. Dialogs paint at 0 and menus at 1, so a toast shows over an
 /// open dialog and a menu opened after it still shows over the toast.
 const TOAST_LAYER: usize = 1;
@@ -300,8 +303,19 @@ impl Root {
 
         let io = Io::global(cx);
         let newest = Sonora::global(cx).releases.clone();
-        let home_state =
-            cx.new(|cx| Home::new(library.clone(), session.clone(), newest, io.clone(), cx));
+        let settings = Sonora::global(cx).settings.clone();
+        let plays = Sonora::global(cx).history.clone();
+        let home_state = cx.new(|cx| {
+            Home::new(
+                library.clone(),
+                session.clone(),
+                settings,
+                newest,
+                plays,
+                io.clone(),
+                cx,
+            )
+        });
         let home = cx.new(|cx| HomeView::new(home_state, playback.clone(), cx));
         let metal = Sonora::global(cx).metal.clone();
         let discover = cx.new(|cx| DiscoverView::new(metal, cx));
@@ -1567,7 +1581,9 @@ impl Render for Root {
         // page colour under them would stack a second alpha beneath both.
         let grounded = dissolving && !show_sign_in && matches!(self.view, RootView::Workspace);
         // Opening fullscreen fades the player in while it zooms up from a little smaller. The zoom
-        // lets go as soon as what is left of it is under half a pixel.
+        // lets go as soon as what is left of it is under half a pixel. The player fades as one
+        // layer, so the visualizer's band blurs only the player and arrives with it at full
+        // strength rather than frosting the workspace under the fade.
         let zooming = self.fullscreen_hidden(window, cx);
         let left = self.fullscreen_left(window, cx);
         let away = (zooming > 0. || left.is_some_and(|left| left > 0.))
@@ -1697,7 +1713,9 @@ impl Render for Root {
                     .when(hidden > 0. && dissolving, |this| {
                         this.opacity(stacked(hidden, parted.background.a))
                     })
-                    .when(zooming > 0., |this| this.opacity(1. - zooming).occlude())
+                    .when(zooming > 0., |this| {
+                        this.layer_opacity(1. - zooming).occlude()
+                    })
                     .when_some(zoom, |this, zoom| this.layer_scale(zoom))
                     .child(shell),
             )
@@ -1715,7 +1733,10 @@ impl Render for Root {
                         .opacity(hidden),
                 )
             })
-            // The fullscreen player fades out over the workspace it gives way to.
+            // The fullscreen player fades out over the workspace it gives way to, as one layer
+            // that keeps the visualizer's band blurring at full strength until it is gone. The
+            // layer stays just short of whole from its first frame, so the band never blurs the
+            // workspace under it.
             // Its cover draws above the fade and flies down onto the player bar's. Over a
             // see-through workspace it fades out with that workspace's entrance instead.
             .when_some(left, |this, left| {
@@ -1726,10 +1747,13 @@ impl Render for Root {
                         .right_0()
                         .bottom_0()
                         .top(-bar)
-                        .opacity(match grounded {
-                            true => hidden,
-                            false => left * left,
-                        })
+                        .layer_opacity(
+                            match grounded {
+                                true => hidden,
+                                false => left * left,
+                            }
+                            .min(NEARLY_WHOLE),
+                        )
                         .child(parting(
                             &parted,
                             bar,
